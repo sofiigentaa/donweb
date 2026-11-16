@@ -96,9 +96,9 @@
         <p class="auth-toggle" onclick="toggleAuthMode()">¿No tenés cuenta? Registrate</p>
     </div>
     <div id="auth-register" style="display:none;">
-        <input type="text" id="reg-name" placeholder="Tu nombre">
+        <input type="text" id="reg-name" placeholder="Tu nombre" maxlength="160">
         <input type="email" id="reg-email" placeholder="Email">
-        <input type="password" id="reg-pass" placeholder="Contraseña">
+        <input type="password" id="reg-pass" placeholder="Contraseña (mínimo 8 caracteres)" minlength="8" maxlength="128">
         <button onclick="doRegister()">Crear Cuenta</button>
         <p class="auth-toggle" onclick="toggleAuthMode()">¿Ya tenés cuenta? Ingresá</p>
     </div>
@@ -135,6 +135,42 @@
     let chatHistory = [];
     let currentUser = localStorage.getItem('customerName');
     let authToken = localStorage.getItem('customerToken');
+
+    // Todo texto que viene de la base se escapa antes de ponerlo en el HTML.
+    function esc(value) {
+        return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function authHeaders() {
+        const h = { 'Content-Type': 'application/json' };
+        if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+        return h;
+    }
+    function sessionExpired() {
+        localStorage.removeItem('customerToken');
+        localStorage.removeItem('customerName');
+        currentUser = null; authToken = null;
+        document.getElementById('auth-btn').textContent = 'Ingresar';
+        document.getElementById('auth-btn').onclick = openAuth;
+        alert('Tu sesión venció. Volvé a ingresar.');
+        openAuth();
+    }
+    // Mensaje legible a partir de un error de la API (texto o lista de validaciones)
+    const FIELD_NAMES = { name: 'Nombre', email: 'Email', password: 'Contraseña' };
+    function errorText(data) {
+        if (typeof data.detail === 'string') return data.detail;
+        if (Array.isArray(data.detail)) {
+            return data.detail.map(e => {
+                const field = FIELD_NAMES[e.loc?.[e.loc.length - 1]] || 'Dato';
+                if (e.type === 'string_too_short') return `${field}: tiene que tener al menos ${e.ctx?.min_length} caracteres.`;
+                if (e.type === 'value_error' && field === 'Email') return 'Email: no es una dirección válida.';
+                return `${field}: ${String(e.msg).replace(/^Value error, /, '')}`;
+            }).join('\n');
+        }
+        return 'No se pudo completar la operación.';
+    }
+
+    // Disponible para vender = stock − reservadas
+    const available = p => Math.max(p.stock_quantity - (p.reserved_quantity || 0), 0);
 
     // Actualizar UI si ya está logueado
     if (currentUser) {
@@ -187,12 +223,18 @@
                 document.getElementById('log-totp').style.display = 'block';
                 alert("Ingresá tu código de 6 dígitos.");
             } else {
-                alert(data.detail);
+                alert(errorText(data));
             }
         } catch(e) { alert("Error de conexión"); }
     }
 
     async function doRegister() {
+        const name = document.getElementById('reg-name').value.trim();
+        const email = document.getElementById('reg-email').value.trim();
+        const password = document.getElementById('reg-pass').value;
+        if (name.length < 2) return alert('Ingresá tu nombre.');
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return alert('Ingresá un email válido.');
+        if (password.length < 8) return alert('La contraseña tiene que tener al menos 8 caracteres.');
         const payload = {
             name: document.getElementById('reg-name').value,
             email: document.getElementById('reg-email').value,
@@ -211,7 +253,7 @@
                 closeAll();
                 alert(`¡Bienvenida/o, ${data.name}! Tu cuenta quedó creada.`);
             } else {
-                alert(data.detail);
+                alert(errorText(data));
             }
         } catch(e) { alert("Error de conexión"); }
     }
@@ -230,19 +272,22 @@
             productsDB = await r.json();
             grid.innerHTML = '';
             productsDB.forEach(p => {
+                const units = available(p);
+                const age = p.min_age == null ? 'Todas las edades' : `Para ${esc(p.min_age)}+ años`;
                 grid.innerHTML += `
                     <div class="card">
                         <div>
-                            <h3>${p.name}</h3>
-                            <span class="age">Para ${p.min_age}+ años</span>
+                            <h3>${esc(p.name)}</h3>
+                            <span class="age">${age}</span>
                             <div class="price">$${parseFloat(p.price).toLocaleString('es-AR')}</div>
-                            <div class="stock">Stock: ${p.stock_quantity} u.</div>
+                            <div class="stock">Disponibles: ${units} u.</div>
                         </div>
-                        <button class="add-btn" ${p.stock_quantity <= 0 ? 'disabled' : ''} onclick="addToCart('${p.sku}')">
-                            ${p.stock_quantity <= 0 ? 'Agotado' : 'Agregar al carrito'}
+                        <button class="add-btn" ${units <= 0 ? 'disabled' : ''} data-sku="${esc(p.sku)}">
+                            ${units <= 0 ? 'Agotado' : 'Agregar al carrito'}
                         </button>
                     </div>`;
             });
+            grid.querySelectorAll('.add-btn[data-sku]').forEach(btn => btn.onclick = () => addToCart(btn.dataset.sku));
         } catch(e) { grid.innerHTML = '<p>Error cargando productos.</p>'; }
     }
 
@@ -255,7 +300,7 @@
         const prod = productsDB.find(p => p.sku === sku);
         const existing = cart.find(item => item.sku === sku);
         if (existing) {
-            if (existing.qty < prod.stock_quantity) existing.qty++;
+            if (existing.qty < available(prod)) existing.qty++;
             else alert("Límite de stock alcanzado.");
         } else {
             cart.push({ sku, name: prod.name, price: parseFloat(prod.price), qty: 1 });
@@ -267,7 +312,7 @@
         const item = cart.find(i => i.sku === sku);
         if (!item) return;
         const prod = productsDB.find(p => p.sku === sku);
-        if (delta > 0 && prod && item.qty >= prod.stock_quantity) {
+        if (delta > 0 && prod && item.qty >= available(prod)) {
             alert("Límite de stock alcanzado.");
             return;
         }
@@ -290,15 +335,16 @@
             count += item.qty;
             container.innerHTML += `
                 <div class="cart-item">
-                    <div><b>${item.name}</b><br><span style="color:var(--primary)">$${item.price.toLocaleString('es-AR')}</span></div>
+                    <div><b>${esc(item.name)}</b><br><span style="color:var(--primary)">$${item.price.toLocaleString('es-AR')}</span></div>
                     <div class="qty-controls">
-                        <button class="qty-btn" onclick="changeQty('${item.sku}', -1)">-</button>
+                        <button class="qty-btn" data-sku="${esc(item.sku)}" data-delta="-1">-</button>
                         <span>${item.qty}</span>
-                        <button class="qty-btn" onclick="changeQty('${item.sku}', 1)">+</button>
+                        <button class="qty-btn" data-sku="${esc(item.sku)}" data-delta="1">+</button>
                     </div>
                 </div>`;
         });
         
+        container.querySelectorAll('.qty-btn').forEach(b => b.onclick = () => changeQty(b.dataset.sku, Number(b.dataset.delta)));
         badge.textContent = count;
         totalLabel.textContent = '$' + total.toLocaleString('es-AR');
         checkoutBtn.disabled = cart.length === 0;
@@ -317,17 +363,17 @@
         try {
             const r = await fetch(API + '/orders', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders(),
+                // El servidor toma el cliente de la sesión y asigna estado, origen y vendedor.
                 body: JSON.stringify({
-                    customer_name: currentUser,
                     items: cart.map(i => ({ sku: i.sku, quantity: i.qty })),
-                    fulfillment: "pickup",
-                    origin: "web"
-                    // Nota: No enviamos 'seller_name'. El backend lo asigna equitativamente.
+                    fulfillment: "pickup"
                 })
             });
-            
-            if (r.ok) {
+
+            if (r.status === 401) {
+                sessionExpired();
+            } else if (r.ok) {
                 const data = await r.json();
                 alert(`¡Gracias ${currentUser}! Pedido creado: ${data.order_number}`);
                 cart = []; renderCart(); toggleCart(); loadStore();
@@ -364,12 +410,14 @@
         chatHistory.push({ role: "user", content: txt });
         try {
             const r = await fetch(API + '/assistant/chat', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ messages: chatHistory, assistant: "atencion" })
+                method: 'POST', headers: authHeaders(),
+                body: JSON.stringify({ messages: chatHistory.slice(-20), assistant: "atencion" })
             });
             const data = await r.json();
-            addMsg('ai', data.reply);
-            chatHistory.push({ role: "assistant", content: data.reply });
+            if (r.status === 401) { sessionExpired(); return; }
+            const reply = data.reply || (typeof data.detail === 'string' ? data.detail : 'No pude responder. Probá de nuevo.');
+            addMsg('ai', reply);
+            if (data.reply) chatHistory.push({ role: "assistant", content: data.reply });
         } catch(e) {
             addMsg('ai', 'Error de IA.', 'background:#fecaca');
         }

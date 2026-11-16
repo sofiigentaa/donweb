@@ -11,6 +11,10 @@ from app.database import SessionLocal
 from app.models import Product, Seller
 from app.routers import create_order
 from app.schemas import OrderCreate, OrderItemCreate
+from app.security import Principal
+
+# El seed carga los pedidos de ejemplo como lo haría el administrador.
+SEED_ADMIN = Principal(role="admin", user=None)
 
 
 PRODUCTS = [
@@ -100,7 +104,7 @@ def main() -> None:
                 notes=demo["notes"],
                 seller_name=demo["seller_name"],
             )
-            create_order(payload, db)
+            create_order(payload, db, SEED_ADMIN)
             added_o += 1
         print(f"Pedidos demo: {added_o} nuevos, {len(DEMO_ORDERS) - added_o} ya existían (total {len(DEMO_ORDERS)})")
     finally:

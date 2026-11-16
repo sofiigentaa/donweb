@@ -11,6 +11,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models import Customer, CustomerOrder, OrderItem, Product
 from app.routers import _build_ai_context
+from app.security import Principal
 
 
 @pytest.fixture()
@@ -57,8 +58,13 @@ def test_context_finds_product_by_sku(db):
 
 
 def test_context_finds_order(db):
-    facts = _build_ai_context(db, "¿Cómo está el pedido J-0156?")
+    facts = _build_ai_context(db, "¿Cómo está el pedido J-0156?", Principal(role="admin", user=None))
     assert any("Pedido J-0156" in fact and "Paula Méndez" in fact for fact in facts)
+
+
+def test_context_hides_orders_from_anonymous(db):
+    facts = _build_ai_context(db, "¿Cómo está el pedido J-0156?")
+    assert not any("Paula Méndez" in fact for fact in facts)
 
 
 def test_context_finds_product_by_name(db):

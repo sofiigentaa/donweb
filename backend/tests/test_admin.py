@@ -74,5 +74,7 @@ def test_admin_can_create_seller(client):
 
 
 def test_admins_are_not_listed_as_sellers(client):
-    names = [s["name"] for s in client.get("/api/v1/sellers").json()]
+    assert client.get("/api/v1/sellers").status_code == 401
+    token = _login(client, "admin@test.com", ADMIN_SECRET).json()["access_token"]
+    names = [s["name"] for s in client.get("/api/v1/sellers", headers={"Authorization": f"Bearer {token}"}).json()]
     assert names == ["Vendedora"]

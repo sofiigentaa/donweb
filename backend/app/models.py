@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -28,6 +28,10 @@ class Customer(TimestampMixin, Base):
 
 class Product(TimestampMixin, Base):
     __tablename__ = "products"
+    __table_args__ = (
+        CheckConstraint("stock_quantity >= 0", name="ck_products_stock_nonneg"),
+        CheckConstraint("reserved_quantity >= 0", name="ck_products_reserved_nonneg"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     sku: Mapped[str] = mapped_column(String(60), unique=True, index=True)
@@ -113,6 +117,7 @@ class Task(TimestampMixin, Base):
     priority: Mapped[str] = mapped_column(String(20), default="normal")
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seller_id: Mapped[int | None] = mapped_column(ForeignKey("sellers.id"), index=True)
 
 
 class ActivityLog(Base):

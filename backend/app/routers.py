@@ -1,37 +1,58 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
-
-from decimal import Decimal
-
-from sqlalchemy import func, text
-
 import logging
 import re
 import unicodedata
+from collections import defaultdict
+from decimal import Decimal
 
 import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
 from app.config import settings
 from app.database import get_db
 from app.models import (
     ActivityLog, Customer, CustomerOrder, OrderItem, Product, Seller, StockMovement, Task,
 )
 from app.schemas import (
-    ActivityLogCreate, ActivityLogRead, ChatRequest, ChatResponse, TaskUpdate,
-    CustomerCreate, CustomerRead, OrderCreate, OrderRead,
-    ProductCreate, ProductRead, SellerRead, TaskCreate, TaskRead,
+    ActivityLogCreate, ActivityLogRead, ChatRequest, ChatResponse, CustomerCreate, CustomerRead,
+    OrderCreate, OrderRead, OrderUpdate, ProductCreate, ProductRead, SellerRead, TaskCreate,
+    TaskRead, TaskUpdate,
+)
+from app.security import (
+    Principal, RateLimiter, client_ip, get_optional_principal, require_roles, too_many,
 )
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+# Permisos: el panel principal es del administrador; la App Vendedores, de cada vendedor;
+# la tienda, de los clientes registrados. Ver el informe de QA (BUG-004 / BUG-007).
+admin_only = require_roles("admin")
+staff_only = require_roles("admin", "seller")
+buyer_only = require_roles("admin", "customer")
+
+
+def _normalize(text: str) -> str:
+    """Minúsculas y sin tildes, para comparar 'muñeca' con 'muneca'."""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _available(prod: Product) -> int:
+    """Disponible para vender = stock − reservadas."""
+    return max(prod.stock_quantity - (prod.reserved_quantity or 0), 0)
+
+
+# ---------- Clientes (datos personales: solo admin) ----------
 
 @router.get("/customers", response_model=list[CustomerRead], tags=["customers"])
 def list_customers(
     q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
+    _: Principal = Depends(admin_only),
 ):
     statement = select(Customer).where(Customer.active.is_(True)).order_by(Customer.name).limit(limit)
     if q:
@@ -40,7 +61,7 @@ def list_customers(
 
 
 @router.post("/customers", response_model=CustomerRead, status_code=status.HTTP_201_CREATED, tags=["customers"])
-def create_customer(payload: CustomerCreate, db: Session = Depends(get_db)):
+def create_customer(payload: CustomerCreate, db: Session = Depends(get_db), _: Principal = Depends(admin_only)):
     customer = Customer(**payload.model_dump())
     db.add(customer)
     db.commit()
@@ -48,22 +69,24 @@ def create_customer(payload: CustomerCreate, db: Session = Depends(get_db)):
     return customer
 
 
+# ---------- Productos (lectura pública; alta solo admin) ----------
+
 @router.get("/products", response_model=list[ProductRead], tags=["stock"])
 def list_products(
     q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=100, ge=1, le=300),
     db: Session = Depends(get_db),
 ):
-    statement = select(Product).where(Product.active.is_(True)).order_by(Product.name).limit(limit)
-    if q:
-        statement = statement.where(
-            Product.name.ilike(f"%{q}%") | Product.sku.ilike(f"%{q}%")
-        )
-    return db.scalars(statement).all()
+    products = db.scalars(select(Product).where(Product.active.is_(True)).order_by(Product.name)).all()
+    if q and q.strip():
+        # Búsqueda sin distinguir tildes ni mayúsculas ('construccion' encuentra 'construcción').
+        needle = _normalize(q.strip())
+        products = [p for p in products if needle in _normalize(p.name) or needle in _normalize(p.sku)]
+    return products[:limit]
 
 
 @router.post("/products", response_model=ProductRead, status_code=status.HTTP_201_CREATED, tags=["stock"])
-def create_product(payload: ProductCreate, db: Session = Depends(get_db)):
+def create_product(payload: ProductCreate, db: Session = Depends(get_db), _: Principal = Depends(admin_only)):
     product = Product(**payload.model_dump())
     db.add(product)
     try:
@@ -75,27 +98,74 @@ def create_product(payload: ProductCreate, db: Session = Depends(get_db)):
     return product
 
 
+# ---------- Tareas ----------
+
+_TASK_NEXT = {"pending": "in_progress", "in_progress": "done"}
+
+
+def _find_seller(db: Session, name: str) -> Seller:
+    sellers = db.scalars(
+        select(Seller).where(func.lower(Seller.name) == name.strip().lower(), Seller.active.is_(True),
+                             Seller.is_admin.is_(False))
+    ).all()
+    if not sellers:
+        raise HTTPException(status_code=422, detail=f"No existe el vendedor '{name}'.")
+    if len(sellers) > 1:
+        raise HTTPException(status_code=409, detail=f"Hay más de un vendedor llamado '{name}'. Renombrá uno.")
+    return sellers[0]
+
+
 @router.get("/tasks", response_model=list[TaskRead], tags=["tasks"])
 def list_tasks(
     status_filter: str = Query(default="pending", alias="status", pattern="^(pending|in_progress|done|all)$"),
     db: Session = Depends(get_db),
+    principal: Principal = Depends(staff_only),
 ):
     statement = select(Task).order_by(Task.created_at.desc()).limit(200)
     if status_filter != "all":
         statement = statement.where(Task.status == status_filter)
+    if not principal.is_admin:
+        # Cada vendedor ve solo sus tareas (por ID, no por cómo empieza el nombre).
+        statement = statement.where(Task.seller_id == principal.user.id)
     return db.scalars(statement).all()
 
 
 @router.post("/tasks", response_model=TaskRead, status_code=status.HTTP_201_CREATED, tags=["tasks"])
-def create_task(payload: TaskCreate, db: Session = Depends(get_db)):
-    task = Task(**payload.model_dump())
+def create_task(payload: TaskCreate, db: Session = Depends(get_db), _: Principal = Depends(admin_only)):
+    data = payload.model_dump(exclude={"seller_name"})
+    if payload.seller_name:
+        data["seller_id"] = _find_seller(db, payload.seller_name).id
+    task = Task(**data)
     db.add(task)
     db.commit()
     db.refresh(task)
     return task
 
 
-# ---------- Orders ----------
+@router.patch("/tasks/{task_id}", response_model=TaskRead, tags=["tasks"])
+def update_task(
+    task_id: int,
+    payload: TaskUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(staff_only),
+):
+    task = db.get(Task, task_id)
+    if not task or (not principal.is_admin and task.seller_id != principal.user.id):
+        raise HTTPException(status_code=404, detail="Tarea no encontrada")
+    if payload.status != task.status and _TASK_NEXT.get(task.status) != payload.status:
+        raise HTTPException(
+            status_code=409,
+            detail=f"No se puede pasar una tarea de '{task.status}' a '{payload.status}'.",
+        )
+    task.status = payload.status
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+# ---------- Pedidos ----------
+
+_ORDER_FLOW = ["pend", "conf", "prep", "listo", "entr"]
 
 
 def _order_to_dict(order: CustomerOrder) -> dict:
@@ -126,96 +196,102 @@ def _order_to_dict(order: CustomerOrder) -> dict:
     }
 
 
-@router.post("/orders", response_model=OrderRead, status_code=status.HTTP_201_CREATED, tags=["orders"])
-def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
-    # Serializa la generación de order_number entre requests concurrentes.
-    db.execute(text("SELECT pg_advisory_xact_lock(42)"))
+def _next_order_number(db: Session) -> str:
+    """Siguiente J-xxxx. Solo mira números J- y los compara como números, no como texto."""
+    numbers = db.scalars(select(CustomerOrder.order_number).where(CustomerOrder.order_number.like("J-%"))).all()
+    used = [int(n[2:]) for n in numbers if re.fullmatch(r"J-\d+", n)]
+    return f"J-{(max(used, default=0) + 1):04d}"
 
-    # Idempotencia: si el cliente envía un número y ya existe, devolverlo tal cual.
-    if payload.order_number:
-        existing = db.scalar(
-            select(CustomerOrder).where(CustomerOrder.order_number == payload.order_number)
-        )
+
+def _least_busy_seller(db: Session) -> Seller | None:
+    sellers = db.scalars(
+        select(Seller).where(Seller.active.is_(True), Seller.is_admin.is_(False)).order_by(Seller.id)
+    ).all()
+    if not sellers:
+        return None
+    open_tasks = dict(
+        db.execute(
+            select(Task.seller_id, func.count(Task.id))
+            .where(Task.assistant == "vendedores", Task.status != "done", Task.seller_id.is_not(None))
+            .group_by(Task.seller_id)
+        ).all()
+    )
+    return min(sellers, key=lambda s: open_tasks.get(s.id, 0))
+
+
+def _resolve_customer(db: Session, name: str, phone: str | None) -> Customer:
+    """Pedidos cargados por el personal: mismo nombre y mismo teléfono = mismo cliente."""
+    query = select(Customer).where(Customer.name == name, Customer.active.is_(True))
+    query = query.where(Customer.phone == phone) if phone else query.where(Customer.phone.is_(None))
+    customer = db.scalars(query.order_by(Customer.id)).first()
+    if not customer:
+        customer = Customer(name=name, phone=phone)
+        db.add(customer)
+        db.flush()
+    return customer
+
+
+@router.post("/orders", response_model=OrderRead, status_code=status.HTTP_201_CREATED, tags=["orders"])
+def create_order(payload: OrderCreate, db: Session = Depends(get_db), principal: Principal = Depends(buyer_only)):
+    is_customer = principal.role == "customer"
+
+    # Serializa la generación de números y el descuento de stock entre requests concurrentes.
+    if db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(42)"))
+
+    # Idempotencia (solo el personal puede proponer un número J-).
+    if payload.order_number and not is_customer:
+        existing = db.scalar(select(CustomerOrder).where(CustomerOrder.order_number == payload.order_number))
         if existing:
             return _order_to_dict(existing)
 
-    # 1) Resolver productos y validar stock
-    products: dict[str, Product] = {}
+    # 1) Sumar cantidades por SKU y validar contra el disponible (stock − reservadas).
+    wanted: dict[str, int] = defaultdict(int)
     for item in payload.items:
-        prod = db.scalar(select(Product).where(Product.sku == item.sku, Product.active.is_(True)))
+        wanted[item.sku.strip().upper()] += item.quantity
+    products: dict[str, Product] = {}
+    for sku, quantity in wanted.items():
+        prod = db.scalar(select(Product).where(Product.sku == sku, Product.active.is_(True)).with_for_update())
         if not prod:
-            raise HTTPException(status_code=404, detail=f"Producto no encontrado: {item.sku}")
-        if prod.stock_quantity < item.quantity:
+            raise HTTPException(status_code=404, detail=f"Producto no encontrado: {sku}")
+        if _available(prod) < quantity:
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    f"Stock insuficiente de {item.sku}: "
-                    f"hay {prod.stock_quantity}, se piden {item.quantity}"
-                ),
+                detail=f"Stock insuficiente de {sku}: hay {_available(prod)} disponibles, se piden {quantity}",
             )
-        products[item.sku] = prod
+        products[sku] = prod
 
-    # 2) Resolver o crear cliente
-    customer = db.scalar(
-        select(Customer).where(Customer.name == payload.customer_name, Customer.active.is_(True))
-    )
-    if not customer:
-        customer = Customer(name=payload.customer_name, phone=payload.customer_phone)
-        db.add(customer)
-        db.flush()
-
-    # 3) Resolver o crear vendedor (Reparto Equitativo / Load Balancing)
-    seller = None
-    if payload.seller_name:
-        seller = db.scalar(select(Seller).where(Seller.name == payload.seller_name))
+    # 2) Cliente: el de la sesión en la tienda; nombre + teléfono si lo carga el personal.
+    if is_customer:
+        customer = principal.user
     else:
-        # Balanceo de carga: buscar al vendedor con menos tareas pendientes
-        sellers = db.scalars(select(Seller).where(Seller.active.is_(True), Seller.is_admin.is_(False))).all()
-        if sellers:
-            loads = []
-            for sel in sellers:
-                # Contar cuántas tareas pendientes tiene
-                task_count = db.scalar(
-                    select(func.count(Task.id)).where(
-                        Task.assistant == "vendedores",
-                        Task.status != "done",
-                        Task.title.like(f"{sel.name}:%")
-                    )
-                )
-                loads.append((sel, task_count))
-            # Ordenar por cantidad de tareas (ascendente)
-            loads.sort(key=lambda x: x[1])
-            seller = loads[0][0]
+        if not payload.customer_name:
+            raise HTTPException(status_code=422, detail="Falta el nombre del cliente.")
+        customer = _resolve_customer(db, payload.customer_name, payload.customer_phone)
 
-    # 4) Resolver order_number (provisto por el cliente o generado secuencialmente)
-    if payload.order_number:
-        order_number = payload.order_number
-    else:
-        last_number = db.execute(select(func.max(CustomerOrder.order_number))).scalar()
-        next_n = 1
-        if last_number and last_number.startswith("J-"):
-            try:
-                next_n = int(last_number[2:]) + 1
-            except ValueError:
-                pass
-        order_number = f"J-{next_n:04d}"
+    # 3) Vendedor: el indicado (debe existir) o el que tenga menos tareas abiertas.
+    seller = _find_seller(db, payload.seller_name) if payload.seller_name and not is_customer else None
+    if seller is None:
+        seller = _least_busy_seller(db)
 
-    # 5) Total desde precios reales de la DB
-    total = sum(
-        (products[i.sku].price * i.quantity for i in payload.items),
-        start=Decimal("0.00"),
-    )
+    # 4) Disponibilidad según la confianza del stock: si algo es "manual", hay que verificarlo.
+    needs_check = any(p.stock_trust == "manual" for p in products.values())
+    computed_availability = "sinver" if needs_check else "confloc"
 
-    # 6) Crear el pedido
+    order_number = (payload.order_number if payload.order_number and not is_customer
+                    else _next_order_number(db))
+    total = sum((products[sku].price * qty for sku, qty in wanted.items()), start=Decimal("0.00"))
+
     order = CustomerOrder(
         order_number=order_number,
         customer_id=customer.id,
         seller_id=seller.id if seller else None,
-        status=payload.status,
+        # Un cliente no puede fijar estado, pago, disponibilidad ni origen.
+        status="pend" if is_customer else payload.status,
         fulfillment=payload.fulfillment,
-        availability=payload.availability,
-        payment_status=payload.payment_status,
-        origin=payload.origin,
+        availability=computed_availability if is_customer else (payload.availability or computed_availability),
+        payment_status="sinpagar" if is_customer else payload.payment_status,
+        origin="web" if is_customer else payload.origin,
         gift_wrap=payload.gift_wrap,
         notes=payload.notes,
         total=total,
@@ -223,33 +299,21 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
     db.add(order)
     db.flush()
 
-    # 6.5) Crear tarea automática para el vendedor asignado
     if seller:
-        task = Task(
+        db.add(Task(
             title=f"{seller.name}: Preparar un pedido",
             description=order_number,
             assistant="vendedores",
             priority="normal",
-            status="pending"
-        )
-        db.add(task)
+            status="pending",
+            seller_id=seller.id,
+        ))
 
-    # 7) Items + descuento de stock + movimiento de stock
-    for item in payload.items:
-        prod = products[item.sku]
-        db.add(OrderItem(
-            order_id=order.id,
-            product_id=prod.id,
-            quantity=item.quantity,
-            unit_price=prod.price,
-        ))
-        prod.stock_quantity -= item.quantity
-        db.add(StockMovement(
-            product_id=prod.id,
-            quantity_delta=-item.quantity,
-            reason="order",
-            reference=order_number,
-        ))
+    for sku, quantity in wanted.items():
+        prod = products[sku]
+        db.add(OrderItem(order_id=order.id, product_id=prod.id, quantity=quantity, unit_price=prod.price))
+        prod.stock_quantity -= quantity
+        db.add(StockMovement(product_id=prod.id, quantity_delta=-quantity, reason="order", reference=order_number))
 
     db.commit()
     db.refresh(order)
@@ -260,45 +324,99 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
 def list_orders(
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
+    _: Principal = Depends(admin_only),
 ):
-    statement = (
-        select(CustomerOrder)
-        .order_by(CustomerOrder.created_at.desc())
-        .limit(limit)
-    )
-    rows = db.scalars(statement).unique().all()
+    rows = db.scalars(select(CustomerOrder).order_by(CustomerOrder.created_at.desc()).limit(limit)).unique().all()
     return [_order_to_dict(o) for o in rows]
 
 
-@router.get("/orders/{order_number}", response_model=OrderRead, tags=["orders"])
-def get_order(order_number: str, db: Session = Depends(get_db)):
-    order = db.scalar(
-        select(CustomerOrder).where(CustomerOrder.order_number == order_number)
+def _get_visible_order(db: Session, order_number: str, principal: Principal) -> CustomerOrder:
+    order = db.scalar(select(CustomerOrder).where(func.upper(CustomerOrder.order_number) == order_number.upper()))
+    visible = order is not None and (
+        principal.is_admin
+        or (principal.role == "seller" and order.seller_id == principal.user.id)
+        or (principal.role == "customer" and order.customer_id == principal.user.id)
     )
-    if not order:
+    if not visible:
         raise HTTPException(status_code=404, detail=f"Pedido no encontrado: {order_number}")
+    return order
+
+
+@router.get("/orders/{order_number}", response_model=OrderRead, tags=["orders"])
+def get_order(
+    order_number: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_roles("admin", "seller", "customer")),
+):
+    return _order_to_dict(_get_visible_order(db, order_number, principal))
+
+
+@router.patch("/orders/{order_number}", response_model=OrderRead, tags=["orders"])
+def update_order(
+    order_number: str,
+    payload: OrderUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(admin_only),
+):
+    order = _get_visible_order(db, order_number, principal)
+    if payload.status and payload.status != order.status:
+        if order.status in ("entr", "canc"):
+            raise HTTPException(status_code=409, detail="El pedido ya está cerrado.")
+        if payload.status != "canc" and (
+            _ORDER_FLOW.index(payload.status) < _ORDER_FLOW.index(order.status)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"No se puede volver de '{order.status}' a '{payload.status}'.",
+            )
+        if payload.status == "canc":
+            # Cancelar devuelve las unidades al stock.
+            for item in order.items:
+                item.product.stock_quantity += item.quantity
+                db.add(StockMovement(product_id=item.product_id, quantity_delta=item.quantity,
+                                     reason="cancel", reference=order.order_number))
+        order.status = payload.status
+    if payload.availability:
+        order.availability = payload.availability
+    if payload.payment_status:
+        order.payment_status = payload.payment_status
+    db.add(ActivityLog(actor_type="admin", actor_id=principal.user.id, action="order_update",
+                       entity_type="order", entity_id=order.id,
+                       details=f"{order.order_number}: estado {order.status}"))
+    db.commit()
+    db.refresh(order)
     return _order_to_dict(order)
 
 
-# ---------- Activity Logs ----------
-
+# ---------- Historial de actividad (solo admin) ----------
 
 @router.get("/activity-logs", response_model=list[ActivityLogRead], tags=["activity"])
 def list_activity_logs(
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
+    _: Principal = Depends(admin_only),
 ):
-    statement = select(ActivityLog).order_by(ActivityLog.created_at.desc()).limit(limit)
-    return db.scalars(statement).all()
+    return db.scalars(select(ActivityLog).order_by(ActivityLog.created_at.desc()).limit(limit)).all()
 
 
 @router.post("/activity-logs", response_model=ActivityLogRead, status_code=status.HTTP_201_CREATED, tags=["activity"])
-def create_activity_log(payload: ActivityLogCreate, db: Session = Depends(get_db)):
-    log = ActivityLog(**payload.model_dump())
+def create_activity_log(
+    payload: ActivityLogCreate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(admin_only),
+):
+    log = ActivityLog(**payload.model_dump(), actor_id=principal.user.id)
     db.add(log)
     db.commit()
     db.refresh(log)
     return log
+
+
+@router.get("/sellers", response_model=list[SellerRead], tags=["sellers"])
+def list_sellers(db: Session = Depends(get_db), _: Principal = Depends(admin_only)):
+    return db.scalars(
+        select(Seller).where(Seller.active.is_(True), Seller.is_admin.is_(False)).order_by(Seller.name)
+    ).all()
 
 
 # ---------- IA (modelo compatible con la API de OpenAI: llama.cpp, Groq, OpenRouter...) ----------
@@ -347,13 +465,9 @@ _ASSISTANT_ROLES = {
              "tienen poco stock o hay que reponer.",
     "local": "Coordinás al equipo del local: pedidos pendientes, qué hay que preparar y quién se encarga.",
     "vendedores": "Coordinás a los vendedores: qué pedidos tienen que preparar o atender y su avance.",
+    "seguimiento": "Hacés el seguimiento de los pedidos: avisás a los clientes cuando están listos "
+                   "y recordás retiros pendientes.",
 }
-
-
-def _normalize(text: str) -> str:
-    """Minúsculas y sin tildes, para comparar 'muñeca' con 'muneca'."""
-    decomposed = unicodedata.normalize("NFKD", text.lower())
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def _has_any(normalized: str, words: tuple[str, ...]) -> bool:
@@ -362,10 +476,6 @@ def _has_any(normalized: str, words: tuple[str, ...]) -> bool:
 
 def _money(value: Decimal) -> str:
     return "$" + f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".").removesuffix(",00")
-
-
-def _available(prod: Product) -> int:
-    return max(prod.stock_quantity - (prod.reserved_quantity or 0), 0)
 
 
 def _product_fact(prod: Product) -> str:
@@ -424,16 +534,35 @@ def _search_products(db: Session, normalized: str) -> list[Product]:
     return [prod for *_, prod in scored[:8]]
 
 
-def _build_ai_context(db: Session, text: str) -> list[str]:
+def _order_visible(order: CustomerOrder, principal: Principal | None) -> bool:
+    """El chat es público: un pedido solo se muestra al admin, a su vendedor o a su cliente."""
+    if principal is None:
+        return False
+    return (
+        principal.is_admin
+        or (principal.role == "seller" and order.seller_id == principal.user.id)
+        or (principal.role == "customer" and order.customer_id == principal.user.id)
+    )
+
+
+def _find_visible_order(db: Session, number: str, principal: Principal | None) -> CustomerOrder | None:
+    order = db.scalar(select(CustomerOrder).where(func.upper(CustomerOrder.order_number) == number))
+    return order if order is not None and _order_visible(order, principal) else None
+
+
+def _build_ai_context(db: Session, text: str, principal: Principal | None = None) -> list[str]:
     """Busca en la base los datos reales que el usuario está consultando."""
     facts: list[str] = []
     normalized = _normalize(text)
 
     for number in sorted({m.upper() for m in _ORDER_RE.findall(text)}):
-        order = db.scalar(
-            select(CustomerOrder).where(func.upper(CustomerOrder.order_number) == number)
-        )
-        facts.append(_order_fact(order) if order else f"No existe un pedido {number}.")
+        order = _find_visible_order(db, number, principal)
+        if order:
+            facts.append(_order_fact(order))
+        elif principal is None:
+            facts.append(f"Para consultar el pedido {number} el cliente tiene que iniciar sesión.")
+        else:
+            facts.append(f"No hay un pedido {number} asociado a esta cuenta.")
 
     skus = sorted({m.upper() for m in _SKU_RE.findall(text)} - {n.upper() for n in _ORDER_RE.findall(text)})
     for sku in skus:
@@ -450,7 +579,7 @@ def _build_ai_context(db: Session, text: str) -> list[str]:
         facts.append("Productos con poco stock (3 o menos disponibles):" if low else "No hay productos con poco stock.")
         facts.extend(_product_fact(prod) for prod in low)
 
-    if _has_any(normalized, _PENDING_WORDS):
+    if _has_any(normalized, _PENDING_WORDS) and principal is not None and principal.is_admin:
         orders = db.scalars(
             select(CustomerOrder)
             .where(CustomerOrder.status.in_(_ACTIVE_ORDER_STATUSES))
@@ -489,7 +618,7 @@ def _build_ai_context(db: Session, text: str) -> list[str]:
     return facts
 
 
-def _direct_reply(db: Session, text: str) -> str | None:
+def _direct_reply(db: Session, text: str, principal: Principal | None = None) -> str | None:
     """Respuestas exactas para consultas simples de stock/precio/pedido.
 
     Evita que el modelo invente cantidades o precios.
@@ -519,11 +648,11 @@ def _direct_reply(db: Session, text: str) -> str | None:
 
     if len(order_numbers) == 1 and not skus:
         number = next(iter(order_numbers))
-        order = db.scalar(
-            select(CustomerOrder).where(func.upper(CustomerOrder.order_number) == number)
-        )
+        if principal is None:
+            return f"Para ver el estado del pedido {number}, iniciá sesión con la cuenta con la que compraste."
+        order = _find_visible_order(db, number, principal)
         if not order:
-            return f"No encontré el pedido {number}. ¿Me confirmás el número?"
+            return f"No encontré el pedido {number} en tu cuenta. ¿Me confirmás el número?"
         items = ", ".join(f"{item.quantity}x {item.product.name}" for item in order.items)
         status = _ORDER_STATUS.get(order.status, order.status)
         return (
@@ -566,22 +695,35 @@ def _chat_history(payload: ChatRequest) -> list[dict[str, str]]:
     return history
 
 
+chat_requests_by_ip = RateLimiter(max_events=20, window_seconds=60)
+
+
 @router.post("/assistant/chat", response_model=ChatResponse, tags=["ai"])
-def chat_with_ai(payload: ChatRequest, db: Session = Depends(get_db)):
+def chat_with_ai(
+    payload: ChatRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    principal: Principal | None = Depends(get_optional_principal),
+):
+    ip = client_ip(request)
+    if wait := chat_requests_by_ip.retry_after(ip):
+        raise too_many(wait)
+    chat_requests_by_ip.hit(ip)
+
     history = _chat_history(payload)
     user_turns = [msg["content"] for msg in history if msg["role"] == "user"]
     if not user_turns:
         return {"reply": "¡Hola! ¿En qué te puedo ayudar?"}
     last_text = user_turns[-1]
 
-    direct = _direct_reply(db, last_text)
+    direct = _direct_reply(db, last_text, principal)
     if direct is not None:
         return {"reply": direct}
 
-    facts = _build_ai_context(db, last_text)
+    facts = _build_ai_context(db, last_text, principal)
     if not facts and len(user_turns) > 1:
         # Preguntas de seguimiento ("¿y cuánto sale?"): usamos el turno anterior.
-        facts = _build_ai_context(db, user_turns[-2])
+        facts = _build_ai_context(db, user_turns[-2], principal)
 
     role = _ASSISTANT_ROLES.get(payload.assistant, _ASSISTANT_ROLES["atencion"])
     system_prompt = (
@@ -639,21 +781,3 @@ def chat_with_ai(payload: ChatRequest, db: Session = Depends(get_db)):
         "reply": "Ahora no puedo procesar consultas abiertas. Pasame el SKU del producto "
                  "o el número de pedido (por ejemplo J-0156) y te doy el dato al instante."
     }
-
-
-@router.patch("/tasks/{task_id}", response_model=TaskRead, tags=["tasks"])
-def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db)):
-    task = db.scalar(select(Task).where(Task.id == task_id))
-    if not task:
-        raise HTTPException(status_code=404, detail="Tarea no encontrada")
-    task.status = payload.status
-    db.commit()
-    db.refresh(task)
-    return task
-
-
-@router.get("/sellers", response_model=list[SellerRead], tags=["sellers"])
-def list_sellers(db: Session = Depends(get_db)):
-    return db.scalars(
-        select(Seller).where(Seller.active.is_(True), Seller.is_admin.is_(False)).order_by(Seller.name)
-    ).all()

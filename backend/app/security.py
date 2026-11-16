@@ -1,71 +1,192 @@
-from datetime import datetime, timedelta
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.orm import Session
-from sqlalchemy import select
+import base64
+import io
+import threading
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
-from app.database import get_db
-from app.models import Customer, Seller
 import pyotp
 import qrcode
-import io
-import base64
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.database import get_db
+from app.models import Customer, Seller
 
 SECRET_KEY = settings.secret_key
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
+# Personal (vendedores y admins): sesión de un turno. Clientes: una semana.
+TOKEN_LIFETIME = {
+    "admin": timedelta(hours=12),
+    "seller": timedelta(hours=12),
+    "customer": timedelta(days=7),
+}
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
+
 def verify_password(plain_password, hashed_password):
-    if not hashed_password: return False
+    if not hashed_password:
+        return False
     return pwd_context.verify(plain_password, hashed_password)
+
 
 def get_password_hash(password):
     return pwd_context.hash(password)
 
+
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
+    lifetime = TOKEN_LIFETIME.get(to_encode.get("role"), timedelta(hours=12))
+    now = datetime.now(timezone.utc)
+    to_encode["iat"] = now
+    to_encode["exp"] = now + lifetime
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
-async def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
-    credentials_exception = HTTPException(
+
+# ---------- Quién está llamando ----------
+
+@dataclass
+class Principal:
+    role: str  # "admin" | "seller" | "customer"
+    user: Customer | Seller
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+
+def _unauthorized(detail: str = "Iniciá sesión para continuar.") -> HTTPException:
+    return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="No se pudieron validar las credenciales",
+        detail=detail,
         headers={"WWW-Authenticate": "Bearer"},
     )
-    if not token: return None
-        
+
+
+def get_optional_principal(
+    token: str | None = Depends(oauth2_scheme), db: Session = Depends(get_db)
+) -> Principal | None:
+    """Devuelve quién llama, o None sin token. Un token inválido o vencido es 401."""
+    if not token:
+        return None
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: int = payload.get("sub")
-        role: str = payload.get("role")
-        if user_id is None or role is None: raise credentials_exception
-    except JWTError:
-        raise credentials_exception
+        user_id = int(payload["sub"])
+        role = payload["role"]
+    except (JWTError, KeyError, TypeError, ValueError):
+        raise _unauthorized("Tu sesión venció. Volvé a ingresar.")
 
     if role == "customer":
-        user = db.scalar(select(Customer).where(Customer.id == int(user_id)))
-    elif role == "seller":
-        user = db.scalar(select(Seller).where(Seller.id == int(user_id)))
+        user = db.get(Customer, user_id)
+        if not user or not user.active:
+            raise _unauthorized()
+    elif role in ("seller", "admin"):
+        user = db.get(Seller, user_id)
+        # El rol se vuelve a comprobar contra la base: si le quitan el admin, deja de serlo.
+        if not user or not user.active or (role == "admin") != bool(user.is_admin):
+            raise _unauthorized()
     else:
-        raise credentials_exception
-        
-    if user is None: raise credentials_exception
-    return user
+        raise _unauthorized()
+    return Principal(role=role, user=user)
+
+
+def require_principal(principal: Principal | None = Depends(get_optional_principal)) -> Principal:
+    if principal is None:
+        raise _unauthorized()
+    return principal
+
+
+def require_roles(*roles: str):
+    """Dependencia: exige sesión con alguno de los roles indicados."""
+    def dependency(principal: Principal = Depends(require_principal)) -> Principal:
+        if principal.role not in roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No tenés permiso para esta acción.")
+        return principal
+    return dependency
+
+
+def require_admin(principal: Principal | None = Depends(get_optional_principal)) -> Seller:
+    """Exige un administrador activo. Sin sesión o con otro rol: 401."""
+    if principal is None or not principal.is_admin:
+        raise _unauthorized("Iniciá sesión como administrador.")
+    return principal.user
+
+
+# ---------- Límite de intentos (fuerza bruta, abuso del chat) ----------
+
+def client_ip(request: Request) -> str:
+    # Render agrega la IP real del cliente al final de X-Forwarded-For;
+    # los valores anteriores los puede inventar el propio cliente.
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+class RateLimiter:
+    """Ventana deslizante en memoria. Alcanza para una sola instancia (plan de Render)."""
+
+    def __init__(self, max_events: int, window_seconds: int):
+        self.max_events = max_events
+        self.window = window_seconds
+        self._events: dict[str, deque] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _prune(self, key: str, now: float) -> deque:
+        events = self._events[key]
+        while events and now - events[0] > self.window:
+            events.popleft()
+        return events
+
+    def retry_after(self, key: str) -> int:
+        """Segundos hasta que se libere un lugar; 0 si no está bloqueado."""
+        with self._lock:
+            now = time.monotonic()
+            events = self._prune(key, now)
+            if len(events) < self.max_events:
+                return 0
+            return max(1, int(self.window - (now - events[0])) + 1)
+
+    def hit(self, key: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._prune(key, now).append(now)
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._events.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+
+def too_many(retry_after: int) -> HTTPException:
+    minutes = max(1, round(retry_after / 60))
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=f"Demasiados intentos. Probá de nuevo en {minutes} minuto{'s' if minutes > 1 else ''}.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+# ---------- 2FA ----------
 
 def generate_totp_secret():
     return pyotp.random_base32()
 
+
 def get_totp_uri(secret: str, email: str):
     return pyotp.totp.TOTP(secret).provisioning_uri(name=email, issuer_name="Jugueteria Caballito")
+
 
 def generate_qr_base64(uri: str):
     qr = qrcode.make(uri)
@@ -73,28 +194,9 @@ def generate_qr_base64(uri: str):
     qr.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
+
 def verify_totp(secret: str, code: str):
-    if not secret or not code: return False
-    totp = pyotp.TOTP(secret)
-    return totp.verify(code)
-
-
-def require_admin(token: str | None = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Seller:
-    """Exige un token válido de un administrador activo."""
-    unauthorized = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Iniciá sesión como administrador.",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if not token:
-        raise unauthorized
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except JWTError:
-        raise unauthorized
-    if payload.get("role") != "admin" or payload.get("sub") is None:
-        raise unauthorized
-    admin = db.scalar(select(Seller).where(Seller.id == int(payload["sub"])))
-    if not admin or not admin.is_admin or not admin.active:
-        raise unauthorized
-    return admin
+    if not secret or not code:
+        return False
+    # valid_window=1: acepta el código anterior/siguiente (desfase de reloj o tipeo lento).
+    return pyotp.TOTP(secret).verify(code.strip(), valid_window=1)

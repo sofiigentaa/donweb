@@ -165,7 +165,7 @@ select.lang{border:1px solid var(--line);background:var(--surface);border-radius
 /* actividad */
 .feed{background:var(--surface);border-radius:24px;padding:18px;box-shadow:var(--shadow);min-width:0}
 .feed ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto}
-.feed li{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:10px;align-items:start;font-size:14px;padding:8px 10px;background:var(--surface-2);border-radius:12px}
+.feed li{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:10px;align-items:start;font-size:14px;padding:8px 10px;background:var(--surface-2);border-radius:12px;overflow-wrap:anywhere}
 .feed li .dot{width:12px;height:12px;border-radius:4px;margin-top:4px}
 .feed li time{font-family:var(--f-mono);font-size:11px;color:var(--muted);white-space:nowrap;padding-top:3px}
 .tag{display:inline-block;font-size:11px;font-weight:700;border-radius:6px;padding:0 6px;margin-left:4px;vertical-align:1px}
@@ -195,7 +195,7 @@ select.lang{border:1px solid var(--line);background:var(--surface);border-radius
 .prop.no{opacity:.6}
 .suggest{display:flex;flex-wrap:wrap;gap:6px}
 .suggest button{border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:6px 11px;font-size:13px;font-weight:600}
-.item{background:var(--surface-2);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:6px;font-size:14px}
+.item{background:var(--surface-2);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:6px;font-size:14px;min-width:0;overflow-wrap:anywhere}
 .item .row{display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap}
 .item .num{font-family:var(--f-mono);font-size:13px}
 .item .acts{display:flex;gap:6px;flex-wrap:wrap}
@@ -625,7 +625,7 @@ function renderFeed(){
   const ol=$('#feed'); ol.innerHTML='';
   if(!feed.length){ ol.innerHTML='<li style="display:block" class="muted">'+{es:'Acá aparece lo que los asistentes hacen solos y lo que confirmás vos.',en:'What assistants do on their own and what you confirm shows up here.',pt:'Aqui aparece o que os assistentes fazem sozinhos e o que você confirma.'}[lang]+'</li>'; return; }
   feed.slice(0,30).forEach(f=>{
-    const bb=BOTS.find(x=>x.id===f.bot);
+    const bb=BOTS.find(x=>x.id===f.bot)||{color:'var(--muted)',name:{es:'Equipo',en:'Team',pt:'Equipe'}};
     const li=document.createElement('li');
     const t=typeof f.text==='object'?f.text[lang]:f.text;
     li.innerHTML='<span class="dot" style="background:'+bb.color+'"></span><span><strong>'+bb.name[lang]+'</strong> '+esc(t)+'</span><time>'+f.at.toLocaleTimeString(lang==='en'?'en-US':lang==='pt'?'pt-BR':'es-AR',{hour:'2-digit',minute:'2-digit'})+'</time>';
@@ -721,6 +721,7 @@ function renderPrep(o){
   b.onclick=()=>{o.st='listo';afterState(o);};
 }
 function afterState(o){
+  if(window.PANEL&&typeof window.PANEL.onOrderState==='function') window.PANEL.onOrderState(o);
   log('pedidos',{es:`${o.n} pasó a ${L.es.ord[o.st]}`,en:`${o.n} moved to ${L.en.ord[o.st]}`,pt:`${o.n} passou para ${L.pt.ord[o.st]}`},'you');
   if(o.st==='listo'){ setTimeout(()=>{say('seguimiento',{es:`Le avisé a ${o.client.split(' ')[0]}`,en:`Told ${o.client.split(' ')[0]}`,pt:`Avisei ${o.client.split(' ')[0]}`}[lang]);log('seguimiento',{es:`avisó a ${o.client} que ${o.n} está listo para retirar`,en:`told ${o.client} that ${o.n} is ready for pickup`,pt:`avisou ${o.client} que ${o.n} está pronto para retirar`},'auto');},900); }
   if(o.st==='conf') { setTimeout(()=>log('seguimiento',{es:`envió a ${o.client} la confirmación de ${o.n}`,en:`sent ${o.client} the confirmation for ${o.n}`,pt:`enviou a ${o.client} a confirmação de ${o.n}`},'auto'),700); }
@@ -730,11 +731,14 @@ function afterState(o){
 function renderFind(){
   dBody.innerHTML='<input id="findIn" placeholder="'+T('findPh')+'" style="border:1px solid var(--line);background:var(--surface-2);border-radius:14px;padding:11px 14px;min-height:46px;width:100%"><p class="muted">'+T('photoSearch')+'</p><div id="findRes" style="display:flex;flex-direction:column;gap:10px"></div>';
   const inp=$('#findIn'); const go=()=>{
-    const q=inp.value.trim().toLowerCase(); const res=$('#findRes'); res.innerHTML='';
-    const prods=S.products.filter(p=>!q||p.name.toLowerCase().includes(q)||p.code.toLowerCase().includes(q));
-    const ords=q?S.orders.filter(o=>o.n.toLowerCase().includes(q)||o.client.toLowerCase().includes(q)):[];
-    ords.forEach(o=>{const d=document.createElement('div');d.className='item';d.innerHTML='<div class="row"><span class="num">'+o.n+'</span><strong>'+esc(o.client)+'</strong></div>'+pillsOf(o);res.appendChild(d);});
-    prods.forEach(p=>{const d=document.createElement('div');d.className='item';d.innerHTML='<div class="row"><strong>'+esc(p.name)+'</strong><span class="pill">'+p.stock+' u.</span></div><div class="muted">'+money(p.price)+' · '+p.age+'+ · '+p.code+'</div><div class="acts"><button class="btn small">'+T('show')+'</button></div>';
+    const norm=t=>String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+    const q=norm(inp.value.trim()); const res=$('#findRes'); res.innerHTML='';
+    const prods=S.products.filter(p=>!q||norm(p.name).includes(q)||norm(p.code).includes(q));
+    const ords=q?S.orders.filter(o=>norm(o.n).includes(q)||norm(o.client).includes(q)):[];
+    if(!q) res.insertAdjacentHTML('beforeend','<div class="sec">'+tr({es:'Todos los productos',en:'All products',pt:'Todos os produtos'})+'</div>');
+    if(q&&!prods.length&&!ords.length){res.insertAdjacentHTML('beforeend','<div class="item"><strong>'+tr({es:'No se encontraron resultados',en:'No results found',pt:'Nenhum resultado encontrado'})+'</strong><div class="muted">'+tr({es:'Probá con otra palabra, el SKU (ej. KC-08), el nombre del cliente o el número de pedido (ej. J-0141).',en:'Try another word, the SKU (e.g. KC-08), the customer name or the order number (e.g. J-0141).',pt:'Tente outra palavra, o SKU (ex. KC-08), o nome do cliente ou o número do pedido (ex. J-0141).'})+'</div></div>');return;}
+    ords.forEach(o=>{const d=document.createElement('div');d.className='item';d.innerHTML='<div class="row"><span class="num">'+esc(o.n)+'</span><strong>'+esc(o.client)+'</strong></div>'+pillsOf(o);res.appendChild(d);});
+    prods.forEach(p=>{const d=document.createElement('div');d.className='item';d.innerHTML='<div class="row"><strong>'+esc(p.name)+'</strong><span class="pill">'+esc(p.stock)+' u.</span></div><div class="muted">'+money(p.price)+' · '+esc(p.age)+'+ · '+esc(p.code)+'</div><div class="acts"><button class="btn small">'+T('show')+'</button></div>';
       d.querySelector('button').onclick=()=>{showOnTV(p,null);closeDrawer();};res.appendChild(d);});
   };
   inp.oninput=go; go(); setTimeout(()=>inp.focus(),50);
@@ -877,7 +881,7 @@ function renderSellers(){
   const f=document.createElement('div');f.className='item';
   f.innerHTML='<label class="muted" for="sTo">'+tr({es:'Vendedor',en:'Seller',pt:'Vendedor'})+'</label><select class="field" id="sTo">'+S.sellers.map(s=>'<option>'+s.n+'</option>').join('')+'</select>'+
    '<label class="muted" for="sWhat">'+tr({es:'Qué necesitás',en:'What you need',pt:'O que precisa'})+'</label><select class="field" id="sWhat">'+Object.keys(REQ).map(k=>'<option value="'+k+'">'+tr(REQ[k])+'</option>').join('')+'</select>'+
-   '<label class="muted" for="sRef">'+tr({es:'Pedido, producto o cliente',en:'Order, product or customer',pt:'Pedido, produto ou cliente'})+'</label><input class="field" id="sRef">';
+   '<label class="muted" for="sRef">'+tr({es:'Pedido, producto o cliente',en:'Order, product or customer',pt:'Pedido, produto ou cliente'})+'</label><input class="field" id="sRef" maxlength="120">';
   const sb=mkBtn(tr({es:'Enviar',en:'Send',pt:'Enviar'}),'main',()=>{
     const r={id:S.rseq++,to:$('#sTo').value,what:$('#sWhat').value,ref:$('#sRef').value.trim(),st:'pend'}; S.reqs.unshift(r); $('#sRef').value='';
     say('vendedores',{es:`Le mandé a ${r.to}: ${REQ[r.what].es}`,en:`Sent to ${r.to}: ${REQ[r.what].en}`,pt:`Enviei a ${r.to}: ${REQ[r.what].pt}`});
@@ -979,7 +983,14 @@ function waBlock(msg,onSend){
    '<button class="btn" type="button">'+tr({es:'Copiar mensaje',en:'Copy message',pt:'Copiar mensagem'})+'</button>';
   const inp=wrap.querySelector('input'), a=wrap.querySelector('a'), cp=wrap.querySelector('button');
   inp.oninput=()=>{waPhone=inp.value; a.href=waLink(msg);};
-  a.onclick=()=>{a.href=waLink(msg); onSend();};
+  a.onclick=e=>{
+    const digits=waPhone.replace(/\D/g,'');
+    if(digits.length<10||digits.length>15){
+      e.preventDefault(); inp.setAttribute('aria-invalid','true'); inp.focus();
+      alert(tr({es:'Ingresá un número de WhatsApp válido: código de país y número, sin espacios (ej. 5493415551234).',en:'Enter a valid WhatsApp number: country code and number, no spaces (e.g. 5493415551234).',pt:'Digite um número de WhatsApp válido: código do país e número, sem espaços (ex. 5493415551234).'}));
+      return;
+    }
+    inp.removeAttribute('aria-invalid'); a.href=waLink(msg); onSend();};
   cp.onclick=()=>{const done=()=>{cp.textContent=tr({es:'Copiado',en:'Copied',pt:'Copiado'});};
     if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(msg).then(done,()=>{const rg=document.createRange();rg.selectNodeContents(pv);const sl=getSelection();sl.removeAllRanges();sl.addRange(rg);cp.textContent=tr({es:'Texto seleccionado',en:'Text selected',pt:'Texto selecionado'});});
     else done();};
@@ -1081,17 +1092,17 @@ const EVENTS=[
    say('atencion',{es:'Marta quiere verlo: lo dejé en la pantallita',en:'Marta wants to see it: it is on the screen',pt:'Marta quer ver: deixei na telinha'}[lang]);
    log('atencion',{es:'pidió al equipo una foto o video del microscopio para Marta',en:'asked the team for a photo or video of the microscope for Marta',pt:'pediu à equipe uma foto ou vídeo do microscópio para a Marta'},'auto');},
  ()=>{S.convs.unshift({who:'Carlos',st:'resuelta',last:'Hola, soy Carlos. Necesito 2 pistas de autos para el sábado, las retiro yo',mins:0});
-   const o={n:'J-0'+(S.seq++),client:'Carlos Medina',items:[['PA-05',2]],deliv:'pickup',st:'conf',av:'reserv',pay:'sinpagar',who:'Nico',origin:'wa',note:'sábado'};S.orders.unshift(o);P('PA-05').reserved+=2;
+   const o={demo:true,n:'J-0'+(S.seq++),client:'Carlos Medina',items:[['PA-05',2]],deliv:'pickup',st:'conf',av:'reserv',pay:'sinpagar',who:'Nico',origin:'wa',note:'sábado'};S.orders.unshift(o);P('PA-05').reserved+=2;
    say('pedidos',{es:`Entendí a Carlos: armé ${o.n}`,en:`Understood Carlos: created ${o.n}`,pt:`Entendi o Carlos: criei ${o.n}`}[lang]);
    log('pedidos',{es:`entendió el mensaje de Carlos y guardó ${o.n} (2 × Pista de autos, retira el sábado) para preparar`,en:`understood Carlos's message and saved ${o.n} (2 × Car track, pickup Saturday) for preparation`,pt:`entendeu a mensagem do Carlos e salvou ${o.n} (2 × Pista de carros, retira sábado) para preparar`});
-   setTimeout(()=>{const r={id:S.rseq++,to:'Nico',what:'prep',ref:o.n,st:'pend'};S.reqs.unshift(r);say('vendedores',{es:'Se lo pasé a Nico',en:'Passed it to Nico',pt:'Passei para o Nico'});log('vendedores',{es:`le mandó a Nico a su app: preparar ${o.n}`,en:`sent Nico in his app: prepare ${o.n}`,pt:`mandou ao Nico no app: preparar ${o.n}`});renderBoard();
+   setTimeout(()=>{const r={demo:true,id:S.rseq++,to:'Nico',what:'prep',ref:o.n,st:'pend'};S.reqs.unshift(r);say('vendedores',{es:'Se lo pasé a Nico',en:'Passed it to Nico',pt:'Passei para o Nico'});log('vendedores',{es:`le mandó a Nico a su app: preparar ${o.n}`,en:`sent Nico in his app: prepare ${o.n}`,pt:`mandou ao Nico no app: preparar ${o.n}`});renderBoard();
      setTimeout(()=>{if(r.st==='pend'){r.st='avz';log('vendedores',{es:`Nico tomó ${o.n} desde la app y está avanzando`,en:`Nico picked up ${o.n} in the app`,pt:`Nico pegou ${o.n} no app`});renderBoard();}},6000);},1800);},
  ()=>{S.convs.unshift({who:'Pedro',st:'derivada',last:'(audio) Quiero hablar con alguien por un cambio',mins:0});
    say('atencion',{es:'Pedro pidió una persona: pausé el bot',en:'Pedro asked for a person: bot paused',pt:'Pedro pediu uma pessoa: bot pausado'}[lang]);
    log('atencion',{es:'transcribió el audio de Pedro, pausó el bot y lo derivó con el historial',en:'transcribed Pedro\'s audio, paused the bot and handed off with history',pt:'transcreveu o áudio do Pedro, pausou o bot e encaminhou com o histórico'},'auto');
    setTimeout(()=>{say('seguimiento',{es:'Alerta: Pedro espera',en:'Alert: Pedro is waiting',pt:'Alerta: Pedro aguarda'}[lang]);},2500);},
  ()=>{const c=S.convs.find(c=>c.who==='Paula');if(c){c.st='resuelta';c.last='Sí, confirmo';}
-   const o={n:'J-0'+(S.seq++),client:'Paula Méndez',items:[['JT-03',1]],deliv:'pickup',st:'conf',av:'reserv',pay:'sinpagar',who:'',origin:'wa'};S.orders.unshift(o);P('JT-03').reserved++;
+   const o={demo:true,n:'J-0'+(S.seq++),client:'Paula Méndez',items:[['JT-03',1]],deliv:'pickup',st:'conf',av:'reserv',pay:'sinpagar',who:'',origin:'wa'};S.orders.unshift(o);P('JT-03').reserved++;
    say('pedidos',{es:`Paula confirmó: ${o.n}`,en:`Paula confirmed: ${o.n}`,pt:`Paula confirmou: ${o.n}`}[lang]);
    log('pedidos',{es:`registró ${o.n} de Paula (1 × Juego de té, $12.900) una sola vez`,en:`logged ${o.n} for Paula (1 × Tea set, $12,900) exactly once`,pt:`registrou ${o.n} da Paula (1 × Jogo de chá, $12.900) uma única vez`},'auto');
    setTimeout(()=>{say('stock',{es:'Reservé 1 por 24 h',en:'Reserved 1 for 24 h',pt:'Reservei 1 por 24 h'}[lang]);log('stock',{es:'reservó 1 Juego de té por 24 h',en:'reserved 1 Tea set for 24 h',pt:'reservou 1 Jogo de chá por 24 h'},'auto');renderBoard();},1600);},
@@ -1115,7 +1126,8 @@ $('#lang').onchange=e=>{lang=e.target.value;store.set('lang',lang);applyLang(); 
 applyLang();
 setTimeout(()=>say('local',{es:'¡Hola! Arrastrame o tocame para hablar',en:'Hi! Drag me or tap to talk',pt:'Oi! Me arraste ou toque para falar'}[lang],5000),800);
 evTimer=setTimeout(nextEvent,4000);
-window.PANEL = { S, feed, chat, renderChat };
+// La simulación de WhatsApp es solo para la demo sin backend: el adaptador la detiene.
+window.PANEL = { S, feed, chat, renderChat, stopDemo(){ live=false; clearTimeout(evTimer); } };
 if (typeof chatBot !== 'undefined') Object.defineProperty(window.PANEL, 'chatBot', { get: () => chatBot });
 if (typeof renderTV === 'function') window.PANEL.renderTV = renderTV;
 if (typeof renderFeed === 'function') window.PANEL.renderFeed = renderFeed;
@@ -1130,6 +1142,81 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
   let API = (location.protocol === 'http:' || location.protocol === 'https:')
     ? location.origin + '/api/v1'
     : DIRECT_API;
+
+  // ---------------------------------------------------------------------
+  // Sesión: el panel es del administrador (misma sesión que admin.html).
+  // Toda llamada a la API lleva el token; si vence, se vuelve a pedir el ingreso.
+  // ---------------------------------------------------------------------
+  const rawFetch = window.fetch.bind(window);
+  const token = () => localStorage.getItem('adminToken');
+  async function fetch(url, opts){
+    opts = Object.assign({}, opts || {});
+    if (String(url).startsWith(API) && token()) {
+      opts.headers = Object.assign({}, opts.headers || {}, { 'Authorization': 'Bearer ' + token() });
+    }
+    const r = await rawFetch(url, opts);
+    if (r.status === 401 && String(url).startsWith(API) && !String(url).endsWith('/auth/login')) showLogin(true);
+    return r;
+  }
+
+  let loginEl = null;
+  function showLogin(expired){
+    if (expired) { localStorage.removeItem('adminToken'); localStorage.removeItem('adminName'); }
+    if (loginEl) { loginEl.hidden = false; return; }
+    loginEl = document.createElement('div');
+    loginEl.id = 'adminLogin';
+    loginEl.setAttribute('role', 'dialog');
+    loginEl.setAttribute('aria-modal', 'true');
+    loginEl.style.cssText = 'position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(20,24,40,.55);backdrop-filter:blur(4px)';
+    loginEl.innerHTML =
+      '<form style="background:#fff;color:#1e293b;border-radius:20px;padding:28px;width:100%;max-width:380px;display:flex;flex-direction:column;gap:10px;box-shadow:0 20px 60px rgba(0,0,0,.25);font-family:inherit">' +
+      '<h2 style="margin:0 0 6px;text-align:center">Ingreso al panel</h2>' +
+      '<p id="alMsg" style="margin:0 0 6px;text-align:center;color:#64748b;font-size:14px">Solo administradores.</p>' +
+      '<input id="alEmail" type="email" placeholder="Email" autocomplete="username" required style="padding:12px;border:1px solid #cbd5e1;border-radius:10px;font:inherit">' +
+      '<input id="alPass" type="password" placeholder="Contraseña" autocomplete="current-password" required style="padding:12px;border:1px solid #cbd5e1;border-radius:10px;font:inherit">' +
+      '<input id="alTotp" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Código de 6 dígitos" hidden style="padding:12px;border:1px solid #cbd5e1;border-radius:10px;font:inherit">' +
+      '<button id="alBtn" type="submit" style="padding:13px;border:0;border-radius:10px;background:#3b78ec;color:#fff;font:inherit;font-weight:700;cursor:pointer">Ingresar</button>' +
+      '</form>';
+    document.body.appendChild(loginEl);
+    const $l = id => loginEl.querySelector('#' + id);
+    loginEl.querySelector('form').onsubmit = async e => {
+      e.preventDefault();
+      const btn = $l('alBtn'); btn.disabled = true;
+      try {
+        const r = await rawFetch(API + '/auth/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: $l('alEmail').value, password: $l('alPass').value, totp_code: $l('alTotp').value })
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.ok && data.role === 'admin') {
+          localStorage.setItem('adminToken', data.access_token);
+          localStorage.setItem('adminName', data.name);
+          loginEl.hidden = true; $l('alPass').value = ''; $l('alTotp').value = '';
+          loadAll();
+        } else if (r.ok) {
+          $l('alMsg').textContent = 'Esta cuenta no es de administrador.';
+        } else if (data.detail === '2FA_REQUIRED') {
+          $l('alTotp').hidden = false; $l('alTotp').focus();
+          $l('alMsg').textContent = 'Ingresá el código de Google Authenticator.';
+        } else {
+          $l('alMsg').textContent = typeof data.detail === 'string' ? data.detail : 'No se pudo ingresar.';
+        }
+      } catch (err) {
+        $l('alMsg').textContent = 'No hay conexión con el servidor.';
+      } finally { btn.disabled = false; }
+    };
+    setTimeout(() => $l('alEmail').focus(), 50);
+  }
+
+  function addLogoutButton(){
+    if (document.getElementById('adminLogout')) return;
+    const b = document.createElement('button');
+    b.id = 'adminLogout'; b.type = 'button'; b.textContent = 'Salir';
+    b.title = 'Cerrar la sesión de administrador';
+    b.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:900;padding:8px 14px;border:0;border-radius:10px;background:#fee2e2;color:#dc2626;font:inherit;font-weight:700;cursor:pointer';
+    b.onclick = () => { localStorage.removeItem('adminToken'); localStorage.removeItem('adminName'); location.reload(); };
+    document.body.appendChild(b);
+  }
 
   // Si el panel se sirve desde otro puerto sin proxy, volvemos al backend directo.
   async function resolveApi(){
@@ -1166,7 +1253,7 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
       const r = await fetch(API + '/products?limit=300');
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const data = await r.json();
-      if (!Array.isArray(data) || data.length === 0) return;
+      if (!Array.isArray(data)) return;
       const mapped = data.map(mapProduct);
       const S = window.PANEL && window.PANEL.S;
       if (!S || !Array.isArray(S.products)) { console.warn('[api] PANEL.S no disponible'); return; }
@@ -1186,7 +1273,7 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
   // ---------------------------------------------------------------------
   function orderToPayload(o){
     return {
-      order_number: typeof o.n === 'string' ? o.n : null,
+      order_number: /^J-\d{4,6}$/.test(o.n || '') ? o.n : null,
       customer_name: o.client || 'Cliente sin nombre',
       items: (o.items || []).map(([sku, qty]) => ({ sku, quantity: qty })),
       fulfillment: o.deliv === 'ship' ? 'ship' : 'pickup',
@@ -1201,6 +1288,7 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
   }
 
   async function postOrder(o){
+    if (o.demo || !token()) return;  // los eventos simulados no se guardan en la base
     const payload = orderToPayload(o);
     if (!payload.items.length) return;
     try {
@@ -1215,6 +1303,10 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
         return;
       }
       console.log('[api] pedido persistido:', data.order_number, '→ db id', data.id);
+      // El servidor decide el número definitivo y la disponibilidad.
+      o.n = data.order_number; o.av = data.availability || o.av; o.who = data.seller_name || o.who; o.__dbId = data.id;
+      if (typeof window.PANEL.renderBoard === 'function') window.PANEL.renderBoard();
+      loadTasks();
       // Refrescar stock desde la DB para reflejar el descuento
       loadProducts();
     } catch(e){
@@ -1236,10 +1328,35 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
     return true;
   }
 
+  // Cambios de estado hechos en el panel (Caballito, preparación, chat): se guardan.
+  async function saveOrderState(o){
+    if (o.demo || !o.__dbId || !token()) return;
+    try {
+      const r = await fetch(API + '/orders/' + encodeURIComponent(o.n), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: o.st, availability: o.av })
+      });
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        console.warn('[api] PATCH /orders falló:', r.status, data.detail || '');
+        if (r.status === 409) { alert(data.detail || 'No se pudo cambiar el estado.'); loadOrders(); }
+      }
+    } catch(e){ console.warn('[api] backend no disponible para PATCH /orders:', e.message); }
+  }
+  window.PANEL = window.PANEL || {};
+  window.PANEL.onOrderState = saveOrderState;
+
   // ---------------------------------------------------------------------
   // Lectura de pedidos desde PostgreSQL: en el arranque, reemplaza S.orders
   // con los pedidos reales y sincroniza S.seq para no chocar números.
   // ---------------------------------------------------------------------
+  function availabilityOf(items){
+    const S = window.PANEL && window.PANEL.S;
+    const manual = items.some(i => ((S && S.products) || []).some(p => p.code === i.sku && p.trust === 'manual'));
+    return manual ? 'sinver' : 'confloc';
+  }
+
   function mapOrder(o){
     return {
       n: o.order_number,
@@ -1247,7 +1364,7 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
       items: (o.items || []).map(i => [i.sku, i.quantity]),
       deliv: o.fulfillment,
       st: o.status,
-      av: o.availability || 'sinver',
+      av: o.availability || availabilityOf(o.items || []),
       pay: o.payment_status || 'sinpagar',
       who: o.seller_name || '',
       wrap: !!o.gift_wrap,
@@ -1264,10 +1381,9 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
       const data = await r.json();
       const S = window.PANEL && window.PANEL.S;
       if (!S || !Array.isArray(S.orders)) { console.warn('[api] PANEL.S.orders no disponible'); return; }
-      if (data.length > 0) {
-        S.orders.length = 0;
-        S.orders.push(...data.map(mapOrder));
-      }
+      // Con sesión, el panel muestra solo datos reales (aunque no haya pedidos).
+      S.orders.length = 0;
+      S.orders.push(...data.map(mapOrder));
       // Sync S.seq al máximo de pedidos de la DB + 1
       const nums = data
         .map(o => parseInt(String(o.order_number || '').replace(/^J-/, ''), 10))
@@ -1293,11 +1409,12 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
       description: r.ref || null,
       assistant: 'vendedores',
       priority: 'normal',
-      status: r.st === 'pend' ? 'pending' : (r.st === 'avz' ? 'in_progress' : 'done')
+      seller_name: r.to
     };
   }
 
   async function postTask(r){
+    if (r.demo || !token()) return;
     const payload = taskToPayload(r);
     try {
       const resp = await fetch(API + '/tasks', {
@@ -1306,7 +1423,9 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
         body: JSON.stringify(payload)
       });
       if (!resp.ok) {
-        console.warn('[api] POST /tasks falló:', resp.status);
+        const data = await resp.json().catch(() => ({}));
+        console.warn('[api] POST /tasks falló:', resp.status, data.detail || '');
+        if (typeof data.detail === 'string') alert(data.detail);
         return;
       }
       const data = await resp.json();
@@ -1350,18 +1469,28 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
         };
       });
       
-      if (mapped.length > 0) {
-        S.reqs = mapped; // Reemplazamos el array para que renderSellers funcione
-        // Como S.reqs es reemplazado, debemos volver a parchearlo
-        S.reqs.__patched = false;
-        patchTasksUnshift();
-      }
+      S.reqs = mapped; // Reemplazamos el array para que renderSellers funcione
+      // Como S.reqs es reemplazado, debemos volver a parchearlo
+      S.reqs.__patched = false;
+      patchTasksUnshift();
       
       if (typeof window.PANEL.renderBoard === 'function') window.PANEL.renderBoard();
       console.log('[api] tareas cargadas desde PostgreSQL:', mapped.length);
     } catch(e){
       console.warn('[api] backend no disponible para GET /tasks:', e.message);
     }
+  }
+
+  async function loadSellers(){
+    try {
+      const r = await fetch(API + '/sellers');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      const S = window.PANEL && window.PANEL.S;
+      if (!S || !data.length) return;
+      S.sellers = data.map(sl => ({ n: sl.name, where: { es: 'App conectada', en: 'App connected', pt: 'App conectado' } }));
+      if (typeof window.PANEL.renderBoard === 'function') window.PANEL.renderBoard();
+    } catch(e){ console.warn('[api] no se pudieron cargar los vendedores:', e.message); }
   }
 
   // ---------------------------------------------------------------------
@@ -1377,6 +1506,7 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
   }
 
   async function postActivity(f){
+    if (!token()) return;
     const payload = activityToPayload(f);
     try {
       const resp = await fetch(API + '/activity-logs', {
@@ -1429,11 +1559,9 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
         };
       });
       
-      if (mapped.length > 0) {
-        // Reemplazamos el contenido respetando la referencia original del array
-        feed.length = 0;
-        feed.push(...mapped);
-      }
+      // Reemplazamos el contenido respetando la referencia original del array
+      feed.length = 0;
+      feed.push(...mapped);
       
       if (typeof window.PANEL.renderFeed === 'function') window.PANEL.renderFeed();
       console.log('[api] historial de actividad cargado:', mapped.length);
@@ -1588,13 +1716,22 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
     }
   };
 
+  async function loadAll(){
+    addLogoutButton();
+    await loadProducts();  // primero: la disponibilidad de los pedidos depende del stock
+    await Promise.all([loadOrders(), loadTasks(), loadActivity(), loadSellers()]);
+  }
+
   async function bootstrap(){
+    // Con backend, el panel muestra datos reales: la simulación de WhatsApp no corre
+    // (si no, cada visita crearía pedidos y descontaría stock de mentira).
+    if (API !== DIRECT_API && typeof window.PANEL.stopDemo === 'function') window.PANEL.stopDemo();
     await resolveApi();
-    await Promise.all([loadProducts(), loadOrders(), loadTasks(), loadActivity()]);
     if (!patchOrdersUnshift()) setTimeout(patchOrdersUnshift, 200);
     if (!patchTasksUnshift()) setTimeout(patchTasksUnshift, 200);
     if (!patchFeedUnshift()) setTimeout(patchFeedUnshift, 200);
     if (!interceptChatForAI()) setTimeout(interceptChatForAI, 200);
+    if (token()) await loadAll(); else showLogin(false);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrap);
   else bootstrap();

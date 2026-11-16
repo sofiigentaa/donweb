@@ -291,6 +291,16 @@
 <script>
     const API = location.protocol.startsWith('http') ? location.origin + '/api/v1' : 'http://127.0.0.1:8000/api/v1';
     const sellerSelect = document.getElementById('seller-select');
+
+    function authHeaders(extra) {
+        return Object.assign({ 'Authorization': 'Bearer ' + localStorage.getItem('sellerToken') }, extra || {});
+    }
+    function sessionExpired() {
+        localStorage.removeItem('sellerToken');
+        localStorage.removeItem('sellerName');
+        alert('Tu sesión venció. Volvé a ingresar.');
+        window.location.reload();
+    }
     const avatarEl = document.getElementById('avatar');
     
     // Ocultar el selector si está logueado (ya sabemos quién es)
@@ -309,16 +319,12 @@
     
     async function loadTasks() {
         try {
-            const currentSeller = localStorage.getItem('sellerName') || sellerSelect.value;
-            const r = await fetch(API + '/tasks?status=all');
+            const r = await fetch(API + '/tasks?status=all', { headers: authHeaders() });
+            if (r.status === 401) return sessionExpired();
             const data = await r.json();
-            
-            // Filtramos: tareas de vendedores, no terminadas, y que el título empiece con el nombre del vendedor
-            const myTasks = data.filter(t => 
-                t.assistant === 'vendedores' && 
-                t.status !== 'done' &&
-                t.title.startsWith(currentSeller)
-            );
+
+            // El servidor ya devuelve solo las tareas de este vendedor.
+            const myTasks = data.filter(t => t.assistant === 'vendedores' && t.status !== 'done');
             
             // Buscamos el detalle de los productos para cada pedido
             const enrichedTasks = await Promise.all(myTasks.map(async t => {
@@ -327,7 +333,7 @@
                 // Si la descripción es un número de pedido (ej. "J-0151"), buscamos sus productos
                 if (t.description && t.description.startsWith('J-')) {
                     try {
-                        const oRes = await fetch(API + '/orders/' + t.description);
+                        const oRes = await fetch(API + '/orders/' + encodeURIComponent(t.description), { headers: authHeaders() });
                         if (oRes.ok) {
                             const o = await oRes.json();
                             const items = o.items.map(i => `${i.quantity} × ${i.product_name}`).join('\n');
@@ -407,11 +413,13 @@
         try {
             const r = await fetch(API + '/tasks/' + id, {
                 method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ status: newStatus })
             });
-            
-            if (r.ok) {
+
+            if (r.status === 401) {
+                sessionExpired();
+            } else if (r.ok) {
                 document.getElementById('loading').style.display = 'block';
                 await loadTasks(); 
             } else {

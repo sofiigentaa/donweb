@@ -49,11 +49,11 @@
         <div class="card">
             <h1>Crear Vendedor</h1>
             <label>Nombre</label>
-            <input type="text" id="name" placeholder="Ej. Sofi">
+            <input type="text" id="name" placeholder="Ej. Sofi" maxlength="160">
             <label>Email</label>
             <input type="email" id="email" placeholder="sofi@jugueteria.com">
             <label>Contraseña</label>
-            <input type="password" id="password" placeholder="Clave segura">
+            <input type="password" id="password" placeholder="Mínimo 8 caracteres" minlength="8" maxlength="128">
             <label>Teléfono (opcional)</label>
             <input type="text" id="phone" placeholder="123456">
             <button id="create-btn" onclick="createSeller()">Crear Vendedor y Generar QR</button>
@@ -130,11 +130,22 @@
             btn.disabled = true;
 
             const payload = {
-                name: document.getElementById('name').value,
-                email: document.getElementById('email').value,
+                name: document.getElementById('name').value.trim(),
+                email: document.getElementById('email').value.trim(),
                 password: document.getElementById('password').value,
-                phone: document.getElementById('phone').value
+                phone: document.getElementById('phone').value.trim() || null
             };
+            const problem =
+                payload.name.length < 2 ? 'Ingresá el nombre del vendedor.' :
+                /[<>]/.test(payload.name) ? 'El nombre no puede tener < ni >.' :
+                !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email) ? 'Ingresá un email válido.' :
+                payload.password.length < 8 ? 'La contraseña tiene que tener al menos 8 caracteres.' : '';
+            if (problem) {
+                alert(problem);
+                btn.textContent = "Crear Vendedor y Generar QR";
+                btn.disabled = false;
+                return;
+            }
 
             try {
                 const r = await fetch(API + '/admin/sellers', {
@@ -152,7 +163,8 @@
                     document.getElementById('res-name').textContent = data.name;
                     document.getElementById('qr-img').src = 'data:image/png;base64,' + data.qr_base64;
                 } else {
-                    alert('Error: ' + data.detail);
+                    alert('Error: ' + (typeof data.detail === 'string' ? data.detail
+                        : (data.detail || []).map(e => String(e.msg).replace(/^Value error, /, '')).join('\n')));
                 }
             } catch(e) {
                 alert('Error de conexión');
