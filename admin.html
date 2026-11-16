@@ -26,24 +26,65 @@
         #login-screen input { margin-bottom: 10px; }
         #login-screen button { margin-top: 5px; }
         .hint { text-align: center; font-size: 0.8rem; color: #64748b; margin-top: 15px; }
+        .link { background: none; color: var(--primary); width: auto; padding: 0; margin: 12px auto 0; display: block; font-size: 0.9rem; font-weight: 600; }
+        .key { font-family: monospace; font-size: 0.95rem; background: #f1f5f9; padding: 6px 10px; border-radius: 6px; word-break: break-all; display: inline-block; }
+        .topbar a { color: var(--primary); font-weight: 600; font-size: 0.9rem; text-decoration: none; }
     </style>
 </head>
 <body>
     <!-- PANTALLA DE LOGIN -->
     <div id="login-screen">
-        <div class="card">
+        <!-- Ingreso -->
+        <div class="card" id="view-login">
             <h1>Ingreso Administrador</h1>
-            <input type="email" id="log-email" placeholder="Email">
-            <input type="password" id="log-pass" placeholder="Contraseña">
+            <input type="email" id="log-email" placeholder="Email" autocomplete="username">
+            <input type="password" id="log-pass" placeholder="Contraseña" autocomplete="current-password">
             <input type="text" id="log-totp" placeholder="Código de 6 dígitos" inputmode="numeric" autocomplete="one-time-code" style="display:none;">
             <button id="login-btn" onclick="doLogin()">Ingresar</button>
-            <p class="hint">Solo administradores.</p>
+            <button class="link" type="button" onclick="showView('forgot')">¿Olvidaste tu contraseña?</button>
+            <button class="link" id="to-register" type="button" onclick="showView('register')" style="display:none;">¿No tenés cuenta? Registrate como administrador</button>
+            <p class="hint">Solo administradores. Los vendedores ingresan en la App Vendedores.</p>
+        </div>
+
+        <!-- Registro -->
+        <div class="card" id="view-register" style="display:none;">
+            <h1>Registro de Administrador</h1>
+            <input type="text" id="reg-name" placeholder="Tu nombre" maxlength="160" autocomplete="name">
+            <input type="email" id="reg-email" placeholder="Email" maxlength="255" autocomplete="email">
+            <input type="password" id="reg-pass" placeholder="Contraseña (mínimo 8 caracteres)" minlength="8" maxlength="128" autocomplete="new-password">
+            <input type="password" id="reg-pass2" placeholder="Repetí la contraseña" minlength="8" maxlength="128" autocomplete="new-password">
+            <input type="text" id="reg-code" placeholder="Código de alta (te lo da otro administrador)" maxlength="128" style="display:none;">
+            <button id="register-btn" onclick="doRegister()">Crear cuenta</button>
+            <button class="link" type="button" onclick="showView('login')">Ya tengo cuenta: ingresar</button>
+        </div>
+
+        <!-- Olvidé mi contraseña: se prueba con el código de Google Authenticator -->
+        <div class="card" id="view-forgot" style="display:none;">
+            <h1>Recuperar contraseña</h1>
+            <p class="hint" style="font-size:0.9rem; margin-top:0;">Abrí Google Authenticator: con tu código de 6 dígitos elegís una contraseña nueva.</p>
+            <input type="email" id="fp-email" placeholder="Email" autocomplete="username">
+            <input type="text" id="fp-totp" placeholder="Código de 6 dígitos" inputmode="numeric" autocomplete="one-time-code" maxlength="10">
+            <input type="password" id="fp-pass" placeholder="Contraseña nueva (mínimo 8 caracteres)" minlength="8" maxlength="128" autocomplete="new-password">
+            <input type="password" id="fp-pass2" placeholder="Repetí la contraseña nueva" minlength="8" maxlength="128" autocomplete="new-password">
+            <button id="fp-btn" onclick="doForgot()">Guardar contraseña nueva</button>
+            <button class="link" type="button" onclick="showView('login')">Volver a ingresar</button>
+            <p class="hint">¿Perdiste el celular con Google Authenticator? Otro administrador puede ayudarte, o se resetea desde el servidor con <code>create_admin.py --reset-2fa</code>.</p>
+        </div>
+
+        <!-- Configurar 2FA tras el registro -->
+        <div class="card" id="view-qr" style="display:none; text-align:center;">
+            <h1>Activá tu código de seguridad</h1>
+            <p class="hint" style="font-size:0.95rem; margin-top:0;">Escaneá este QR con Google Authenticator. Cada vez que ingreses te va a pedir el código de 6 dígitos.</p>
+            <img id="reg-qr" src="" alt="QR para Google Authenticator" style="width:200px;height:200px;margin:10px auto;display:block;">
+            <p class="hint">¿No podés escanearlo? Cargá esta clave a mano:<br><span class="key" id="reg-key"></span></p>
+            <button type="button" onclick="showView('login')">Ya lo escaneé: ingresar</button>
         </div>
     </div>
 
     <div class="container">
         <div class="topbar">
             <span id="admin-name"></span>
+            <a href="/">Ir al panel principal →</a>
             <button class="btn-logout" onclick="logout()">Salir</button>
         </div>
         <div class="card">
@@ -82,10 +123,109 @@
             window.location.reload();
         }
 
-        // Enter en cualquier campo del login equivale a tocar "Ingresar"
-        document.querySelectorAll('#login-screen input').forEach(input =>
+        // Enter en un campo equivale a tocar el botón de esa pantalla
+        document.querySelectorAll('#view-login input').forEach(input =>
             input.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); })
         );
+        document.querySelectorAll('#view-register input').forEach(input =>
+            input.addEventListener('keydown', e => { if (e.key === 'Enter') doRegister(); })
+        );
+        document.querySelectorAll('#view-forgot input').forEach(input =>
+            input.addEventListener('keydown', e => { if (e.key === 'Enter') doForgot(); })
+        );
+
+        async function doForgot() {
+            const email = document.getElementById('fp-email').value.trim();
+            const code = document.getElementById('fp-totp').value.trim();
+            const password = document.getElementById('fp-pass').value;
+            const problem =
+                !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? 'Ingresá tu email.' :
+                !/^\d{6}$/.test(code) ? 'Ingresá el código de 6 dígitos de Google Authenticator.' :
+                password.length < 8 ? 'La contraseña nueva tiene que tener al menos 8 caracteres.' :
+                password !== document.getElementById('fp-pass2').value ? 'Las contraseñas no coinciden.' : '';
+            if (problem) return alert(problem);
+            const btn = document.getElementById('fp-btn'); btn.disabled = true;
+            try {
+                const r = await fetch(API + '/auth/password/reset', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, totp_code: code, new_password: password })
+                });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) return alert('Error: ' + errorText(data));
+                for (const id of ['fp-totp', 'fp-pass', 'fp-pass2', 'log-pass']) document.getElementById(id).value = '';
+                document.getElementById('log-email').value = email;
+                alert(data.message);
+                showView('login');
+            } catch (e) {
+                alert('Error de conexión con el servidor');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        function showView(name) {
+            if (name === 'forgot') document.getElementById('fp-email').value = document.getElementById('log-email').value;
+            for (const v of ['login', 'register', 'qr', 'forgot']) {
+                document.getElementById('view-' + v).style.display = v === name ? 'block' : 'none';
+            }
+            const first = document.querySelector('#view-' + name + ' input');
+            if (first) first.focus();
+        }
+
+        // ¿Se puede registrar un admin? (abierto si todavía no hay ninguno, o con código de alta)
+        async function loadSetup() {
+            try {
+                const r = await fetch(API + '/auth/admin/setup');
+                const setup = await r.json();
+                document.getElementById('to-register').style.display = setup.registration_open ? 'block' : 'none';
+                document.getElementById('reg-code').style.display = setup.code_required ? 'block' : 'none';
+                // Primera vez (no hay ningún admin): directo al registro.
+                if (setup.registration_open && !setup.code_required && !adminToken) showView('register');
+            } catch (e) { /* sin conexión: queda solo el ingreso */ }
+        }
+        loadSetup();
+
+        function errorText(data) {
+            if (typeof data.detail === 'string') return data.detail;
+            return (data.detail || []).map(e => String(e.msg).replace(/^Value error, /, '')).join('\n') || 'No se pudo completar.';
+        }
+
+        async function doRegister() {
+            const name = document.getElementById('reg-name').value.trim();
+            const email = document.getElementById('reg-email').value.trim();
+            const password = document.getElementById('reg-pass').value;
+            const codeInput = document.getElementById('reg-code');
+            const problem =
+                name.length < 2 ? 'Ingresá tu nombre.' :
+                /[<>]/.test(name) ? 'El nombre no puede tener < ni >.' :
+                !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? 'Ingresá un email válido.' :
+                password.length < 8 ? 'La contraseña tiene que tener al menos 8 caracteres.' :
+                password !== document.getElementById('reg-pass2').value ? 'Las contraseñas no coinciden.' :
+                (codeInput.style.display !== 'none' && !codeInput.value.trim()) ? 'Ingresá el código de alta.' : '';
+            if (problem) return alert(problem);
+
+            const btn = document.getElementById('register-btn');
+            btn.disabled = true;
+            try {
+                const r = await fetch(API + '/auth/admin/register', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name, email, password, signup_code: codeInput.value.trim() || null })
+                });
+                const data = await r.json();
+                if (!r.ok) return alert('Error: ' + errorText(data));
+                document.getElementById('reg-qr').src = 'data:image/png;base64,' + data.qr_base64;
+                document.getElementById('reg-key').textContent = data.totp_secret;
+                document.getElementById('log-email').value = data.email;
+                document.getElementById('reg-pass').value = document.getElementById('reg-pass2').value = '';
+                document.getElementById('to-register').style.display = 'none';
+                showView('qr');
+            } catch (e) {
+                alert('Error de conexión con el servidor');
+            } finally {
+                btn.disabled = false;
+            }
+        }
 
         async function doLogin() {
             const btn = document.getElementById('login-btn');

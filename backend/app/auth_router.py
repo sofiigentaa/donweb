@@ -1,10 +1,16 @@
+import hmac
+
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models import Customer, Seller
-from app.schemas import CustomerRegister, CustomerRegisterResponse, LoginRequest, SellerCreate, TokenResponse
+from app.schemas import (
+    AdminRegister, CustomerRegister, CustomerRegisterResponse, LoginRequest, PasswordResetWithCode,
+    SellerCreate, TokenResponse,
+)
 from app.security import (
     RateLimiter, client_ip, create_access_token, generate_qr_base64, generate_totp_secret,
     get_password_hash, get_totp_uri, require_admin, too_many, verify_password, verify_totp,
@@ -17,6 +23,7 @@ router = APIRouter()
 login_failures_by_account = RateLimiter(max_events=5, window_seconds=15 * 60)
 login_failures_by_ip = RateLimiter(max_events=20, window_seconds=15 * 60)
 registrations_by_ip = RateLimiter(max_events=10, window_seconds=60 * 60)
+admin_signups_by_ip = RateLimiter(max_events=5, window_seconds=60 * 60)
 
 
 def _email_in_use(db: Session, email: str) -> bool:
@@ -37,18 +44,23 @@ def register_customer(payload: CustomerRegister, request: Request, db: Session =
         raise HTTPException(status_code=400, detail="El email ya está registrado")
     registrations_by_ip.hit(ip)
 
+    secret = generate_totp_secret()
     customer = Customer(
         name=payload.name,
         email=payload.email,
         password_hash=get_password_hash(payload.password),
+        totp_secret=secret,
     )
     db.add(customer)
     db.commit()
-    db.refresh(customer)
 
-    # Los clientes no usan 2FA (el login solo lo exige a vendedores y admins).
-    token = create_access_token({"sub": str(customer.id), "role": "customer", "name": customer.name})
-    return {"access_token": token, "token_type": "bearer", "role": "customer", "name": customer.name}
+    # Sin sesión todavía: primero escanea el QR; el ingreso pide el código de 6 dígitos.
+    return {
+        "name": customer.name, "email": customer.email,
+        "qr_base64": generate_qr_base64(get_totp_uri(secret, customer.email)),
+        "totp_secret": secret,
+        "message": "Cuenta creada. Escaneá el QR con Google Authenticator y después ingresá.",
+    }
 
 
 @router.post("/auth/login", response_model=TokenResponse, tags=["auth"])
@@ -78,7 +90,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         if not user.totp_secret:
             raise HTTPException(status_code=403, detail="El administrador no tiene 2FA configurado.")
 
-    if role in ("seller", "admin") and user.totp_secret:
+    if user.totp_secret:
         if not payload.totp_code:
             # Contraseña correcta: no cuenta como fallo, solo falta el código.
             raise HTTPException(status_code=401, detail="2FA_REQUIRED")
@@ -88,6 +100,56 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     login_failures_by_account.reset(account)
     token = create_access_token({"sub": str(user.id), "role": role, "name": user.name})
     return {"access_token": token, "token_type": "bearer", "role": role, "name": user.name}
+
+
+def _admin_exists(db: Session) -> bool:
+    return bool(db.scalar(select(Seller.id).where(Seller.is_admin.is_(True)).limit(1)))
+
+
+@router.get("/auth/admin/setup", tags=["auth"])
+def admin_setup_status(db: Session = Depends(get_db)):
+    """Le dice a admin.html si mostrar el registro y si pide código de alta."""
+    exists = _admin_exists(db)
+    return {"registration_open": not exists or bool(settings.admin_signup_code), "code_required": exists}
+
+
+@router.post("/auth/admin/register", tags=["auth"])
+def register_admin(payload: AdminRegister, request: Request, db: Session = Depends(get_db)):
+    ip = client_ip(request)
+    if wait := admin_signups_by_ip.retry_after(ip):
+        raise too_many(wait)
+    admin_signups_by_ip.hit(ip)  # cada intento cuenta: frena la fuerza bruta sobre el código
+
+    if db.bind.dialect.name == "postgresql":
+        # Si dos personas se registran a la vez en una base sin admins, solo pasa la primera.
+        db.execute(text("SELECT pg_advisory_xact_lock(43)"))
+    if _admin_exists(db):
+        if not settings.admin_signup_code:
+            raise HTTPException(
+                status_code=403,
+                detail="El registro de administradores está cerrado. Pedile a un administrador que habilite un código de alta.",
+            )
+        if not payload.signup_code or not hmac.compare_digest(
+            payload.signup_code.strip().encode(), settings.admin_signup_code.encode()
+        ):
+            raise HTTPException(status_code=403, detail="El código de alta no es correcto.")
+    if _email_in_use(db, payload.email):
+        raise HTTPException(status_code=400, detail="El email ya está registrado")
+
+    secret = generate_totp_secret()
+    admin = Seller(
+        name=payload.name, email=payload.email, password_hash=get_password_hash(payload.password),
+        totp_secret=secret, is_admin=True, active=True,
+    )
+    db.add(admin)
+    db.commit()
+    # Sin sesión todavía: primero tiene que escanear el QR (el ingreso de admin exige 2FA).
+    return {
+        "name": admin.name, "email": admin.email,
+        "qr_base64": generate_qr_base64(get_totp_uri(secret, admin.email)),
+        "totp_secret": secret,
+        "message": "Administrador creado. Escaneá el QR con Google Authenticator y después ingresá.",
+    }
 
 
 @router.post("/admin/sellers", tags=["auth"])
@@ -116,3 +178,28 @@ def create_seller(
         "qr_base64": generate_qr_base64(get_totp_uri(secret, seller.email)),
         "message": "Vendedor creado. Escaneá el QR con Google Authenticator.",
     }
+
+
+# ---------- Olvidé mi contraseña (con el código de Google Authenticator) ----------
+
+@router.post("/auth/password/reset", tags=["auth"])
+def reset_password_with_code(payload: PasswordResetWithCode, request: Request, db: Session = Depends(get_db)):
+    """Para cualquier cuenta con Google Authenticator: email + código de 6 dígitos + contraseña nueva."""
+    ip, account = client_ip(request), payload.email
+    wait = max(login_failures_by_account.retry_after(account), login_failures_by_ip.retry_after(ip))
+    if wait:
+        raise too_many(wait)
+
+    user = db.scalar(select(Seller).where(func.lower(Seller.email) == account, Seller.active.is_(True)))
+    if not user:
+        user = db.scalar(select(Customer).where(func.lower(Customer.email) == account, Customer.active.is_(True)))
+    if not user or not user.totp_secret or not verify_totp(user.totp_secret, payload.totp_code):
+        # Mismo mensaje exista o no la cuenta; cuenta como intento fallido.
+        login_failures_by_account.hit(account)
+        login_failures_by_ip.hit(ip)
+        raise HTTPException(status_code=401, detail="El email o el código de Google Authenticator no son correctos.")
+
+    user.password_hash = get_password_hash(payload.new_password)
+    db.commit()
+    login_failures_by_account.reset(account)
+    return {"message": "Listo, ya podés ingresar con tu contraseña nueva.", "email": user.email}

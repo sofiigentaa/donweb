@@ -10,6 +10,7 @@ def _reset_rate_limits():
         auth_router.login_failures_by_account,
         auth_router.login_failures_by_ip,
         auth_router.registrations_by_ip,
+        auth_router.admin_signups_by_ip,
         routers.chat_requests_by_ip,
     ):
         limiter.clear()

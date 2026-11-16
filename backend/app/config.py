@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "openai/gpt-oss-120b"
     llm_timeout: float = 60.0
+    # Registro de administradores: abierto solo mientras no exista ninguno.
+    # Después, hace falta este código (vacío = registro cerrado).
+    admin_signup_code: str = ""
+
     secret_key: str = "dev-only-change-me"
 
     model_config = SettingsConfigDict(

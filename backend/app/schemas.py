@@ -225,9 +225,29 @@ class CustomerRegister(BaseModel):
         return value.strip().lower()
 
 
+class PasswordResetWithCode(BaseModel):
+    """Olvidé mi contraseña: se prueba con el código de Google Authenticator."""
+    email: str = Field(max_length=255)
+    totp_code: str = Field(max_length=10)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _lower(cls, value: str) -> str:
+        return value.strip().lower()
+
+
+class AdminRegister(CustomerRegister):
+    signup_code: str | None = Field(default=None, max_length=128)
+
+
 class SellerCreate(CustomerRegister):
     phone: str | None = Field(default=None, max_length=40)
 
 
-class CustomerRegisterResponse(TokenResponse):
-    qr_base64: str | None = None
+class CustomerRegisterResponse(BaseModel):
+    name: str
+    email: str
+    qr_base64: str
+    totp_secret: str
+    message: str

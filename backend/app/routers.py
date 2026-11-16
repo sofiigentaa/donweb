@@ -330,6 +330,16 @@ def list_orders(
     return [_order_to_dict(o) for o in rows]
 
 
+@router.get("/me/orders", response_model=list[OrderRead], tags=["orders"])
+def my_orders(db: Session = Depends(get_db), principal: Principal = Depends(require_roles("customer"))):
+    """Los pedidos del cliente que inició sesión ("Mis pedidos" en la tienda)."""
+    rows = db.scalars(
+        select(CustomerOrder).where(CustomerOrder.customer_id == principal.user.id)
+        .order_by(CustomerOrder.created_at.desc()).limit(100)
+    ).all()
+    return [_order_to_dict(o) for o in rows]
+
+
 def _get_visible_order(db: Session, order_number: str, principal: Principal) -> CustomerOrder:
     order = db.scalar(select(CustomerOrder).where(func.upper(CustomerOrder.order_number) == order_number.upper()))
     visible = order is not None and (
