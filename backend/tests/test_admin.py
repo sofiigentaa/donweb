@@ -55,13 +55,18 @@ def test_seller_token_cannot_create_sellers(client):
     assert response.status_code == 401
 
 
-def test_admin_login_requires_2fa(client):
+def test_admin_logs_in_with_password_only(client):
+    # Aunque la cuenta conserve un código de Google Authenticator de antes, no se pide.
     response = client.post("/api/v1/auth/login", json={"email": "admin@test.com", "password": "clave1234"})
+    assert response.status_code == 200 and response.json()["role"] == "admin"
+    response = client.post("/api/v1/auth/login", json={"email": "admin@test.com", "password": "mala-clave-1"})
+    assert response.status_code == 401
+
+
+def test_seller_login_still_requires_2fa(client):
+    response = client.post("/api/v1/auth/login", json={"email": "vende@test.com", "password": "clave1234"})
     assert response.status_code == 401
     assert response.json()["detail"] == "2FA_REQUIRED"
-    response = client.post("/api/v1/auth/login",
-                           json={"email": "admin@test.com", "password": "clave1234", "totp_code": "000000"})
-    assert response.status_code == 401
 
 
 def test_admin_can_create_seller(client):

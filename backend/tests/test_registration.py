@@ -43,23 +43,24 @@ def _register_admin(client, **extra):
     return client.post("/api/v1/auth/admin/register", json={**ADMIN, **extra})
 
 
-def _login_admin(client, register_response, email=ADMIN["email"], password=ADMIN["password"]):
-    code = pyotp.TOTP(register_response.json()["totp_secret"]).now()
-    return client.post("/api/v1/auth/login", json={"email": email, "password": password, "totp_code": code})
+def _login_admin(client, register_response=None, email=ADMIN["email"], password=ADMIN["password"]):
+    # Los administradores ingresan solo con email y contraseña.
+    return client.post("/api/v1/auth/login", json={"email": email, "password": password})
 
 
 # ---------- Admin ----------
 
-def test_first_admin_can_register_and_then_log_in_with_2fa(client, db):
+def test_first_admin_can_register_and_then_log_in_with_password_only(client, db):
     assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": True, "code_required": False}
     response = _register_admin(client)
     assert response.status_code == 200
-    assert response.json()["qr_base64"]
-    assert "access_token" not in response.json()  # primero tiene que escanear el QR
-    assert db.scalar(select(Seller).where(Seller.email == "sofi@test.com")).is_admin
+    assert "qr_base64" not in response.json() and "totp_secret" not in response.json()
+    assert "access_token" not in response.json()  # el registro no inicia sesión
+    admin = db.scalar(select(Seller).where(Seller.email == "sofi@test.com"))
+    assert admin.is_admin and admin.totp_secret is None
 
-    without_code = client.post("/api/v1/auth/login", json={"email": ADMIN["email"], "password": ADMIN["password"]})
-    assert without_code.json()["detail"] == "2FA_REQUIRED"
+    wrong = client.post("/api/v1/auth/login", json={"email": ADMIN["email"], "password": "otra-clave-1"})
+    assert wrong.status_code == 401
     login = _login_admin(client, response)
     assert login.status_code == 200 and login.json()["role"] == "admin"
 
@@ -186,12 +187,10 @@ def test_customer_resets_password_with_the_code(client):
     assert _login_customer(client, "paula@test.com", secret, "clave1234").status_code == 401
 
 
-def test_admin_resets_password_with_the_code(client):
-    registered = _register_admin(client)
-    secret = registered.json()["totp_secret"]
-    assert _reset(client, ADMIN["email"], pyotp.TOTP(secret).now()).status_code == 200
-    login = _login_admin(client, registered, password="clave-nueva-1")
-    assert login.status_code == 200 and login.json()["role"] == "admin"
+def test_admin_without_authenticator_cannot_reset_password_with_a_code(client):
+    _register_admin(client)
+    assert _reset(client, ADMIN["email"], "123456").status_code == 401
+    assert _login_admin(client).status_code == 200  # la contraseña original sigue valiendo
 
 
 def test_wrong_code_does_not_change_the_password_and_is_limited(client):
