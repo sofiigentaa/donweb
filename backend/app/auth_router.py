@@ -110,7 +110,11 @@ def _admin_exists(db: Session) -> bool:
 def admin_setup_status(db: Session = Depends(get_db)):
     """Le dice a admin.html si mostrar el registro y si pide código de alta."""
     exists = _admin_exists(db)
-    return {"registration_open": not exists or bool(settings.admin_signup_code), "code_required": exists}
+    return {
+        "registration_open": not exists or bool(settings.admin_signup_code),
+        "code_required": exists,
+        "panel_open": settings.panel_abierto,
+    }
 
 
 @router.post("/auth/admin/register", tags=["auth"])

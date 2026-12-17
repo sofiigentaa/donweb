@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -71,11 +71,37 @@ def _unauthorized(detail: str = "Iniciá sesión para continuar.") -> HTTPExcept
     )
 
 
+OPEN_PANEL_HEADER = "x-panel-abierto"
+
+
+def _open_panel_admin(db: Session) -> Seller:
+    """Con PANEL_ABIERTO, el panel actúa como el primer administrador (o uno interno sin contraseña)."""
+    first_admin = select(Seller).where(Seller.is_admin.is_(True), Seller.active.is_(True)).order_by(Seller.id).limit(1)
+    admin = db.scalar(first_admin)
+    if admin is None:
+        if db.bind.dialect.name == "postgresql":
+            # El panel hace varias llamadas a la vez: solo la primera crea el administrador interno.
+            db.execute(text("SELECT pg_advisory_xact_lock(44)"))
+            admin = db.scalar(first_admin)
+        if admin is None:
+            admin = Seller(name="Panel abierto", is_admin=True, active=True)  # sin email ni contraseña: no puede ingresar
+            db.add(admin)
+        db.commit()
+        db.refresh(admin)
+    return admin
+
+
 def get_optional_principal(
-    token: str | None = Depends(oauth2_scheme), db: Session = Depends(get_db)
+    request: Request, token: str | None = Depends(oauth2_scheme), db: Session = Depends(get_db)
 ) -> Principal | None:
     """Devuelve quién llama, o None sin token. Un token inválido o vencido es 401."""
     if not token:
+        # Panel abierto: las llamadas del panel principal (las marca con una cabecera) entran
+        # como administrador. La tienda y la app de vendedores no la envían y siguen igual.
+        # Crear vendedores (/admin/...) sigue exigiendo una sesión real de administrador.
+        staff_admin = request.url.path.startswith(f"{settings.api_prefix}/admin/")
+        if settings.panel_abierto and not staff_admin and request.headers.get(OPEN_PANEL_HEADER) == "1":
+            return Principal(role="admin", user=_open_panel_admin(db))
         return None
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])

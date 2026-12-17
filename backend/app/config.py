@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     # Después, hace falta este código (vacío = registro cerrado).
     admin_signup_code: str = ""
 
+    # PANEL_ABIERTO=true: el panel principal (/) se usa sin iniciar sesión. Cualquiera que
+    # tenga la dirección puede ver y modificar pedidos, stock, tareas y datos de clientes.
+    # Pensado para demos; para cerrarlo, quitar la variable.
+    panel_abierto: bool = False
+
     secret_key: str = "dev-only-change-me"
 
     model_config = SettingsConfigDict(
