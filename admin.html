@@ -61,24 +61,16 @@
         <!-- Olvidé mi contraseña: se prueba con el código de Google Authenticator -->
         <div class="card" id="view-forgot" style="display:none;">
             <h1>Recuperar contraseña</h1>
-            <p class="hint" style="font-size:0.9rem; margin-top:0;">Abrí Google Authenticator: con tu código de 6 dígitos elegís una contraseña nueva.</p>
+            <p class="hint" style="font-size:0.9rem; margin-top:0;">Si tu cuenta tiene Google Authenticator, con tu código de 6 dígitos elegís una contraseña nueva.</p>
             <input type="email" id="fp-email" placeholder="Email" autocomplete="username">
             <input type="text" id="fp-totp" placeholder="Código de 6 dígitos" inputmode="numeric" autocomplete="one-time-code" maxlength="10">
             <input type="password" id="fp-pass" placeholder="Contraseña nueva (mínimo 8 caracteres)" minlength="8" maxlength="128" autocomplete="new-password">
             <input type="password" id="fp-pass2" placeholder="Repetí la contraseña nueva" minlength="8" maxlength="128" autocomplete="new-password">
             <button id="fp-btn" onclick="doForgot()">Guardar contraseña nueva</button>
             <button class="link" type="button" onclick="showView('login')">Volver a ingresar</button>
-            <p class="hint">¿Perdiste el celular con Google Authenticator? Otro administrador puede ayudarte, o se resetea desde el servidor con <code>create_admin.py --reset-2fa</code>.</p>
+            <p class="hint">Esto sirve para cuentas con Google Authenticator. Si tu cuenta de administrador no lo tiene, la contraseña se cambia desde el servidor con <code>create_admin.py</code>, o se registra un administrador nuevo con un código de alta.</p>
         </div>
 
-        <!-- Configurar 2FA tras el registro -->
-        <div class="card" id="view-qr" style="display:none; text-align:center;">
-            <h1>Activá tu código de seguridad</h1>
-            <p class="hint" style="font-size:0.95rem; margin-top:0;">Escaneá este QR con Google Authenticator. Cada vez que ingreses te va a pedir el código de 6 dígitos.</p>
-            <img id="reg-qr" src="" alt="QR para Google Authenticator" style="width:200px;height:200px;margin:10px auto;display:block;">
-            <p class="hint">¿No podés escanearlo? Cargá esta clave a mano:<br><span class="key" id="reg-key"></span></p>
-            <button type="button" onclick="showView('login')">Ya lo escaneé: ingresar</button>
-        </div>
     </div>
 
     <div class="container">
@@ -165,7 +157,7 @@
 
         function showView(name) {
             if (name === 'forgot') document.getElementById('fp-email').value = document.getElementById('log-email').value;
-            for (const v of ['login', 'register', 'qr', 'forgot']) {
+            for (const v of ['login', 'register', 'forgot']) {
                 document.getElementById('view-' + v).style.display = v === name ? 'block' : 'none';
             }
             const first = document.querySelector('#view-' + name + ' input');
@@ -214,12 +206,11 @@
                 });
                 const data = await r.json();
                 if (!r.ok) return alert('Error: ' + errorText(data));
-                document.getElementById('reg-qr').src = 'data:image/png;base64,' + data.qr_base64;
-                document.getElementById('reg-key').textContent = data.totp_secret;
                 document.getElementById('log-email').value = data.email;
                 document.getElementById('reg-pass').value = document.getElementById('reg-pass2').value = '';
                 document.getElementById('to-register').style.display = 'none';
-                showView('qr');
+                alert(data.message);
+                showView('login');
             } catch (e) {
                 alert('Error de conexión con el servidor');
             } finally {

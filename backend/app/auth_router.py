@@ -18,7 +18,7 @@ from app.security import (
 
 router = APIRouter()
 
-# Fallos de login: por cuenta (frena la fuerza bruta distribuida sobre el 2FA)
+# Fallos de login: por cuenta (frena la fuerza bruta sobre la contraseña y el 2FA)
 # y por IP (frena a quien prueba muchas cuentas).
 login_failures_by_account = RateLimiter(max_events=5, window_seconds=15 * 60)
 login_failures_by_ip = RateLimiter(max_events=20, window_seconds=15 * 60)
@@ -85,12 +85,12 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     if not user or not verify_password(payload.password, user.password_hash):
         fail("Email o contraseña incorrectos")
 
+    # Los administradores ingresan solo con email y contraseña (sin segundo paso),
+    # aunque su cuenta conserve un código de Google Authenticator de antes.
     if role == "seller" and user.is_admin:
         role = "admin"
-        if not user.totp_secret:
-            raise HTTPException(status_code=403, detail="El administrador no tiene 2FA configurado.")
 
-    if user.totp_secret:
+    if role != "admin" and user.totp_secret:
         if not payload.totp_code:
             # Contraseña correcta: no cuenta como fallo, solo falta el código.
             raise HTTPException(status_code=401, detail="2FA_REQUIRED")
@@ -136,19 +136,15 @@ def register_admin(payload: AdminRegister, request: Request, db: Session = Depen
     if _email_in_use(db, payload.email):
         raise HTTPException(status_code=400, detail="El email ya está registrado")
 
-    secret = generate_totp_secret()
     admin = Seller(
         name=payload.name, email=payload.email, password_hash=get_password_hash(payload.password),
-        totp_secret=secret, is_admin=True, active=True,
+        is_admin=True, active=True,
     )
     db.add(admin)
     db.commit()
-    # Sin sesión todavía: primero tiene que escanear el QR (el ingreso de admin exige 2FA).
     return {
         "name": admin.name, "email": admin.email,
-        "qr_base64": generate_qr_base64(get_totp_uri(secret, admin.email)),
-        "totp_secret": secret,
-        "message": "Administrador creado. Escaneá el QR con Google Authenticator y después ingresá.",
+        "message": "Administrador creado. Ya podés ingresar con tu email y contraseña.",
     }
 
 
