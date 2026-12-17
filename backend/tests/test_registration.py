@@ -175,9 +175,11 @@ def test_my_orders_requires_a_customer_session(client):
 
 # ---------- Olvidé mi contraseña: email + código + contraseña nueva ----------
 
-def _reset(client, email, code, new_password="clave-nueva-1"):
-    return client.post("/api/v1/auth/password/reset",
-                       json={"email": email, "totp_code": code, "new_password": new_password})
+def _reset(client, email, code=None, new_password="clave-nueva-1"):
+    body = {"email": email, "new_password": new_password}
+    if code is not None:
+        body["totp_code"] = code
+    return client.post("/api/v1/auth/password/reset", json=body)
 
 
 def test_customer_resets_password_with_the_code(client):
@@ -187,10 +189,11 @@ def test_customer_resets_password_with_the_code(client):
     assert _login_customer(client, "paula@test.com", secret, "clave1234").status_code == 401
 
 
-def test_admin_without_authenticator_cannot_reset_password_with_a_code(client):
+def test_admin_resets_password_with_email_only(client):
     _register_admin(client)
-    assert _reset(client, ADMIN["email"], "123456").status_code == 401
-    assert _login_admin(client).status_code == 200  # la contraseña original sigue valiendo
+    assert _reset(client, ADMIN["email"]).status_code == 200
+    assert _login_admin(client).status_code == 401  # la contraseña anterior ya no vale
+    assert _login_admin(client, password="clave-nueva-1").status_code == 200
 
 
 def test_wrong_code_does_not_change_the_password_and_is_limited(client):
@@ -204,7 +207,7 @@ def test_unknown_email_gets_the_same_answer(client):
     _register_customer(client, "Paula", "paula@test.com")
     unknown = _reset(client, "nadie@test.com", "123456")
     assert unknown.status_code == 401
-    assert unknown.json()["detail"] == "El email o el código no son correctos."
+    assert unknown.json()["detail"] == "No se pudo cambiar la contraseña. Revisá el email o el código."
 
 
 def test_new_password_must_be_long_enough(client):
@@ -212,20 +215,8 @@ def test_new_password_must_be_long_enough(client):
     assert _reset(client, "paula@test.com", pyotp.TOTP(secret).now(), "corta").status_code == 422
 
 
-def test_admin_resets_password_with_the_server_code(client, monkeypatch):
-    from app.config import settings
-    _register_admin(client)
-    # Sin código de alta configurado no hay forma de recuperar por código.
-    assert _reset(client, ADMIN["email"], "codigo-secreto").status_code == 401
-    monkeypatch.setattr(settings, "admin_signup_code", "codigo-secreto")
-    assert _reset(client, ADMIN["email"], "otro-codigo").status_code == 401
-    assert _reset(client, ADMIN["email"], "codigo-secreto").status_code == 200
-    assert _login_admin(client).status_code == 401  # la contraseña anterior ya no vale
-    assert _login_admin(client, password="clave-nueva-1").status_code == 200
-
-
-def test_server_code_does_not_reset_customer_passwords(client, monkeypatch):
-    from app.config import settings
-    monkeypatch.setattr(settings, "admin_signup_code", "codigo-secreto")
+def test_customer_cannot_reset_password_without_a_valid_code(client):
+    # El cambio solo-con-email es de administradores: un cliente sigue necesitando su código.
     _register_customer(client, "Paula", "paula@test.com")
-    assert _reset(client, "paula@test.com", "codigo-secreto").status_code == 401
+    assert _reset(client, "paula@test.com").status_code == 401
+    assert _reset(client, "paula@test.com", "000000").status_code == 401

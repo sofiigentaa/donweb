@@ -180,8 +180,8 @@ def create_seller(
 
 @router.post("/auth/password/reset", tags=["auth"])
 def reset_password_with_code(payload: PasswordResetWithCode, request: Request, db: Session = Depends(get_db)):
-    """Email + código + contraseña nueva. El código es el de Google Authenticator; para un
-    administrador también sirve el código de alta del servidor."""
+    """Olvidé mi contraseña. Un administrador la cambia solo con su email; clientes y
+    vendedores necesitan el código de Google Authenticator."""
     ip, account = client_ip(request), payload.email
     wait = max(login_failures_by_account.retry_after(account), login_failures_by_ip.retry_after(ip))
     if wait:
@@ -190,18 +190,18 @@ def reset_password_with_code(payload: PasswordResetWithCode, request: Request, d
     user = db.scalar(select(Seller).where(func.lower(Seller.email) == account, Seller.active.is_(True)))
     if not user:
         user = db.scalar(select(Customer).where(func.lower(Customer.email) == account, Customer.active.is_(True)))
-    code = payload.totp_code.strip()
-    valid = bool(user and user.totp_secret and verify_totp(user.totp_secret, code))
-    # Administradores (ingresan sin Google Authenticator): también vale el código de alta
-    # que se define en el servidor (ADMIN_SIGNUP_CODE). Sin esa variable, no hay código.
-    if (not valid and isinstance(user, Seller) and user.is_admin and settings.admin_signup_code
-            and hmac.compare_digest(code.encode(), settings.admin_signup_code.encode())):
+    code = (payload.totp_code or "").strip()
+    if isinstance(user, Seller) and user.is_admin:
+        # Los administradores cambian la contraseña solo con su email.
         valid = True
+    else:
+        # Clientes y vendedores: con el código de Google Authenticator.
+        valid = bool(user and user.totp_secret and verify_totp(user.totp_secret, code))
     if not valid:
         # Mismo mensaje exista o no la cuenta; cuenta como intento fallido.
         login_failures_by_account.hit(account)
         login_failures_by_ip.hit(ip)
-        raise HTTPException(status_code=401, detail="El email o el código no son correctos.")
+        raise HTTPException(status_code=401, detail="No se pudo cambiar la contraseña. Revisá el email o el código.")
 
     user.password_hash = get_password_hash(payload.new_password)
     db.commit()
