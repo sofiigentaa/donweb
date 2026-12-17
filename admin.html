@@ -61,14 +61,14 @@
         <!-- Olvidé mi contraseña: se prueba con el código de Google Authenticator -->
         <div class="card" id="view-forgot" style="display:none;">
             <h1>Recuperar contraseña</h1>
-            <p class="hint" style="font-size:0.9rem; margin-top:0;">Si tu cuenta tiene Google Authenticator, con tu código de 6 dígitos elegís una contraseña nueva.</p>
+            <p class="hint" style="font-size:0.9rem; margin-top:0;">Con tu email y el código de recuperación elegís una contraseña nueva.</p>
             <input type="email" id="fp-email" placeholder="Email" autocomplete="username">
-            <input type="text" id="fp-totp" placeholder="Código de 6 dígitos" inputmode="numeric" autocomplete="one-time-code" maxlength="10">
+            <input type="text" id="fp-totp" placeholder="Código de recuperación" autocomplete="one-time-code" maxlength="128">
             <input type="password" id="fp-pass" placeholder="Contraseña nueva (mínimo 8 caracteres)" minlength="8" maxlength="128" autocomplete="new-password">
             <input type="password" id="fp-pass2" placeholder="Repetí la contraseña nueva" minlength="8" maxlength="128" autocomplete="new-password">
             <button id="fp-btn" onclick="doForgot()">Guardar contraseña nueva</button>
             <button class="link" type="button" onclick="showView('login')">Volver a ingresar</button>
-            <p class="hint">Esto sirve para cuentas con Google Authenticator. Si tu cuenta de administrador no lo tiene, la contraseña se cambia desde el servidor con <code>create_admin.py</code>, o se registra un administrador nuevo con un código de alta.</p>
+            <p class="hint">El código de recuperación es el código de alta que se define en el servidor (variable <code>ADMIN_SIGNUP_CODE</code>). Si tu cuenta tiene Google Authenticator, también sirve su código de 6 dígitos.</p>
         </div>
 
     </div>
@@ -132,7 +132,7 @@
             const password = document.getElementById('fp-pass').value;
             const problem =
                 !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? 'Ingresá tu email.' :
-                !/^\d{6}$/.test(code) ? 'Ingresá el código de 6 dígitos de Google Authenticator.' :
+                !code ? 'Ingresá el código de recuperación.' :
                 password.length < 8 ? 'La contraseña nueva tiene que tener al menos 8 caracteres.' :
                 password !== document.getElementById('fp-pass2').value ? 'Las contraseñas no coinciden.' : '';
             if (problem) return alert(problem);
@@ -173,6 +173,12 @@
                 document.getElementById('reg-code').style.display = setup.code_required ? 'block' : 'none';
                 // Primera vez (no hay ningún admin): directo al registro.
                 if (setup.registration_open && !setup.code_required && !adminToken) showView('register');
+                // Enlaces del panel principal: /admin.html#forgot y /admin.html#register
+                else if (!adminToken && location.hash === '#forgot') showView('forgot');
+                else if (!adminToken && location.hash === '#register') {
+                    if (setup.registration_open) showView('register');
+                    else alert('El registro de administradores está cerrado. Pedile a un administrador el código de alta.');
+                }
             } catch (e) { /* sin conexión: queda solo el ingreso */ }
         }
         loadSetup();
