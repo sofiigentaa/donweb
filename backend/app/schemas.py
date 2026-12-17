@@ -226,10 +226,10 @@ class CustomerRegister(BaseModel):
 
 
 class PasswordResetWithCode(BaseModel):
-    """Olvidé mi contraseña: se prueba con el código de Google Authenticator
-    (o, para un administrador, con el código de alta del servidor)."""
+    """Olvidé mi contraseña. Un administrador cambia la contraseña solo con su email.
+    Clientes y vendedores se prueban con el código de Google Authenticator."""
     email: str = Field(max_length=255)
-    totp_code: str = Field(min_length=1, max_length=128)
+    totp_code: str | None = Field(default=None, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
 
     @field_validator("email")

@@ -58,17 +58,15 @@
             <button class="link" type="button" onclick="showView('login')">Ya tengo cuenta: ingresar</button>
         </div>
 
-        <!-- Olvidé mi contraseña: se prueba con el código de Google Authenticator -->
+        <!-- Olvidé mi contraseña: el administrador cambia la contraseña con su email -->
         <div class="card" id="view-forgot" style="display:none;">
             <h1>Recuperar contraseña</h1>
-            <p class="hint" style="font-size:0.9rem; margin-top:0;">Con tu email y el código de recuperación elegís una contraseña nueva.</p>
+            <p class="hint" style="font-size:0.9rem; margin-top:0;">Con tu email elegís una contraseña nueva.</p>
             <input type="email" id="fp-email" placeholder="Email" autocomplete="username">
-            <input type="text" id="fp-totp" placeholder="Código de recuperación" autocomplete="one-time-code" maxlength="128">
             <input type="password" id="fp-pass" placeholder="Contraseña nueva (mínimo 8 caracteres)" minlength="8" maxlength="128" autocomplete="new-password">
             <input type="password" id="fp-pass2" placeholder="Repetí la contraseña nueva" minlength="8" maxlength="128" autocomplete="new-password">
             <button id="fp-btn" onclick="doForgot()">Guardar contraseña nueva</button>
             <button class="link" type="button" onclick="showView('login')">Volver a ingresar</button>
-            <p class="hint">El código de recuperación es el código de alta que se define en el servidor (variable <code>ADMIN_SIGNUP_CODE</code>). Si tu cuenta tiene Google Authenticator, también sirve su código de 6 dígitos.</p>
         </div>
 
     </div>
@@ -128,11 +126,9 @@
 
         async function doForgot() {
             const email = document.getElementById('fp-email').value.trim();
-            const code = document.getElementById('fp-totp').value.trim();
             const password = document.getElementById('fp-pass').value;
             const problem =
                 !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? 'Ingresá tu email.' :
-                !code ? 'Ingresá el código de recuperación.' :
                 password.length < 8 ? 'La contraseña nueva tiene que tener al menos 8 caracteres.' :
                 password !== document.getElementById('fp-pass2').value ? 'Las contraseñas no coinciden.' : '';
             if (problem) return alert(problem);
@@ -140,11 +136,11 @@
             try {
                 const r = await fetch(API + '/auth/password/reset', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ email, totp_code: code, new_password: password })
+                    body: JSON.stringify({ email, new_password: password })
                 });
                 const data = await r.json().catch(() => ({}));
                 if (!r.ok) return alert('Error: ' + errorText(data));
-                for (const id of ['fp-totp', 'fp-pass', 'fp-pass2', 'log-pass']) document.getElementById(id).value = '';
+                for (const id of ['fp-pass', 'fp-pass2', 'log-pass']) document.getElementById(id).value = '';
                 document.getElementById('log-email').value = email;
                 alert(data.message);
                 showView('login');
