@@ -204,9 +204,28 @@ def test_unknown_email_gets_the_same_answer(client):
     _register_customer(client, "Paula", "paula@test.com")
     unknown = _reset(client, "nadie@test.com", "123456")
     assert unknown.status_code == 401
-    assert unknown.json()["detail"] == "El email o el código de Google Authenticator no son correctos."
+    assert unknown.json()["detail"] == "El email o el código no son correctos."
 
 
 def test_new_password_must_be_long_enough(client):
     secret = _register_customer(client, "Paula", "paula@test.com")["totp_secret"]
     assert _reset(client, "paula@test.com", pyotp.TOTP(secret).now(), "corta").status_code == 422
+
+
+def test_admin_resets_password_with_the_server_code(client, monkeypatch):
+    from app.config import settings
+    _register_admin(client)
+    # Sin código de alta configurado no hay forma de recuperar por código.
+    assert _reset(client, ADMIN["email"], "codigo-secreto").status_code == 401
+    monkeypatch.setattr(settings, "admin_signup_code", "codigo-secreto")
+    assert _reset(client, ADMIN["email"], "otro-codigo").status_code == 401
+    assert _reset(client, ADMIN["email"], "codigo-secreto").status_code == 200
+    assert _login_admin(client).status_code == 401  # la contraseña anterior ya no vale
+    assert _login_admin(client, password="clave-nueva-1").status_code == 200
+
+
+def test_server_code_does_not_reset_customer_passwords(client, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "admin_signup_code", "codigo-secreto")
+    _register_customer(client, "Paula", "paula@test.com")
+    assert _reset(client, "paula@test.com", "codigo-secreto").status_code == 401

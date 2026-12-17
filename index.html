@@ -1176,9 +1176,15 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
       '<input id="alPass" type="password" placeholder="Contraseña" autocomplete="current-password" required style="padding:12px;border:1px solid #cbd5e1;border-radius:10px;font:inherit">' +
       '<input id="alTotp" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Código de 6 dígitos" hidden style="padding:12px;border:1px solid #cbd5e1;border-radius:10px;font:inherit">' +
       '<button id="alBtn" type="submit" style="padding:13px;border:0;border-radius:10px;background:#3b78ec;color:#fff;font:inherit;font-weight:700;cursor:pointer">Ingresar</button>' +
+      '<a href="/admin.html#forgot" style="text-align:center;color:#3b78ec;font-size:14px;font-weight:600;text-decoration:none;margin-top:6px">¿Olvidaste tu contraseña?</a>' +
+      '<a id="alReg" href="/admin.html#register" style="text-align:center;color:#3b78ec;font-size:14px;font-weight:600;text-decoration:none">Registrar cuenta</a>' +
       '</form>';
     document.body.appendChild(loginEl);
     const $l = id => loginEl.querySelector('#' + id);
+    // "Registrar cuenta" solo se muestra si el registro de administradores está abierto.
+    rawFetch(API + '/auth/admin/setup').then(r => r.json()).then(setup => {
+      if (!setup.registration_open) $l('alReg').hidden = true;
+    }).catch(() => {});
     loginEl.querySelector('form').onsubmit = async e => {
       e.preventDefault();
       const btn = $l('alBtn'); btn.disabled = true;
