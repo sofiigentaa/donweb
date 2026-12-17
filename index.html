@@ -1149,10 +1149,14 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
   // ---------------------------------------------------------------------
   const rawFetch = window.fetch.bind(window);
   const token = () => localStorage.getItem('adminToken');
+  // Panel abierto (PANEL_ABIERTO=true en el servidor): se usa sin iniciar sesión.
+  let panelOpen = false;
   async function fetch(url, opts){
     opts = Object.assign({}, opts || {});
     if (String(url).startsWith(API) && token()) {
       opts.headers = Object.assign({}, opts.headers || {}, { 'Authorization': 'Bearer ' + token() });
+    } else if (String(url).startsWith(API) && panelOpen) {
+      opts.headers = Object.assign({}, opts.headers || {}, { 'X-Panel-Abierto': '1' });
     }
     const r = await rawFetch(url, opts);
     if (r.status === 401 && String(url).startsWith(API) && !String(url).endsWith('/auth/login')) showLogin(true);
@@ -1717,7 +1721,7 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
   };
 
   async function loadAll(){
-    addLogoutButton();
+    if (token()) addLogoutButton();
     await loadProducts();  // primero: la disponibilidad de los pedidos depende del stock
     await Promise.all([loadOrders(), loadTasks(), loadActivity(), loadSellers()]);
   }
@@ -1731,7 +1735,11 @@ if (typeof renderBoard === 'function') window.PANEL.renderBoard = renderBoard;
     if (!patchTasksUnshift()) setTimeout(patchTasksUnshift, 200);
     if (!patchFeedUnshift()) setTimeout(patchFeedUnshift, 200);
     if (!interceptChatForAI()) setTimeout(interceptChatForAI, 200);
-    if (token()) await loadAll(); else showLogin(false);
+    try {
+      const setup = await (await rawFetch(API + '/auth/admin/setup', { cache: 'no-store' })).json();
+      panelOpen = Boolean(setup.panel_open);
+    } catch (e) { /* sin respuesta: queda el ingreso normal */ }
+    if (token() || panelOpen) await loadAll(); else showLogin(false);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootstrap);
   else bootstrap();

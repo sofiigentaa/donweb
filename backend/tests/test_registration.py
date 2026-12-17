@@ -51,7 +51,7 @@ def _login_admin(client, register_response=None, email=ADMIN["email"], password=
 # ---------- Admin ----------
 
 def test_first_admin_can_register_and_then_log_in_with_password_only(client, db):
-    assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": True, "code_required": False}
+    assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": True, "code_required": False, "panel_open": False}
     response = _register_admin(client)
     assert response.status_code == 200
     assert "qr_base64" not in response.json() and "totp_secret" not in response.json()
@@ -67,7 +67,7 @@ def test_first_admin_can_register_and_then_log_in_with_password_only(client, db)
 
 def test_registration_closes_after_the_first_admin(client):
     _register_admin(client)
-    assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": False, "code_required": True}
+    assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": False, "code_required": True, "panel_open": False}
     second = client.post("/api/v1/auth/admin/register",
                          json={"name": "Intruso", "email": "intruso@test.com", "password": "clave-larga-1"})
     assert second.status_code == 403
@@ -75,7 +75,7 @@ def test_registration_closes_after_the_first_admin(client):
 
 def test_more_admins_need_the_signup_code(client, signup_code):
     _register_admin(client)
-    assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": True, "code_required": True}
+    assert client.get("/api/v1/auth/admin/setup").json() == {"registration_open": True, "code_required": True, "panel_open": False}
     body = {"name": "Nico Admin", "email": "nico.admin@test.com", "password": "clave-larga-1"}
     assert client.post("/api/v1/auth/admin/register", json={**body, "signup_code": "otro"}).status_code == 403
     ok = client.post("/api/v1/auth/admin/register", json={**body, "signup_code": "codigo-secreto"})
